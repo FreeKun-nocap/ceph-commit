@@ -62,12 +62,18 @@ static int usage()
  * would need to be terminated, so the warning is simply suppressed.
  */
 // coverity[root_function:SUPPRESS]
+/**
+ * radosgw 进程入口：初始化配置/存储/前端（HTTP 服务），接收 S3/Swift 请求。
+ *
+ * 核心由 rgw::AppMain 组装：前端绑定端口开始收请求，主线程阻塞等退出信号。
+ */
 int main(int argc, char *argv[])
-{ 
+{
   int r{0};
 
   // dout() messages will be sent to stderr, but FCGX wants messages on stdout
   // Redirect stderr to stdout.
+  // FCGX 要求日志走 stdout，先把 stderr 重定向过去。
   TEMP_FAILURE_RETRY(close(STDERR_FILENO));
   if (TEMP_FAILURE_RETRY(dup2(STDOUT_FILENO, STDERR_FILENO)) < 0) {
     int err = errno;
@@ -77,6 +83,8 @@ int main(int argc, char *argv[])
   }
 
   /* alternative default for module */
+  // RGW 专属默认配置：对象网关是 IO 密集客户端，inflight 上限调大；
+  // 与 mon 的通信默认要求加密 + cephx。
   map<std::string,std::string> defaults = {
     { "debug_rgw", "1/5" },
     { "keyring", "$rgw_data/keyring" },
@@ -99,20 +107,25 @@ int main(int argc, char *argv[])
   int flags = CINIT_FLAG_UNPRIVILEGED_DAEMON_DEFAULTS;
   // Prevent global_init() from dropping permissions until frontends can bind
   // privileged ports
+  // 延迟降权：等前端绑完 80/443 特权端口再丢 root。
   flags |= CINIT_FLAG_DEFER_DROP_PRIVILEGES;
 
+  // 重点调用：全局初始化（配置/鉴权/rados 连接准备）。
   auto cct = rgw_global_init(&defaults, args, CEPH_ENTITY_TYPE_CLIENT,
 			     CODE_ENVIRONMENT_DAEMON, flags);
 
   DoutPrefix dp(cct.get(), dout_subsys, "rgw main: ");
+  // AppMain：RGW 的组装器，前端/各 API/存储抽象层都挂在它上面。
   rgw::AppMain main(&dp);
 
+  // 第一阶段前端初始化（读配置、建前端对象，尚未开始收请求）+ NUMA 亲和。
   main.init_frontends1(false /* nfs */);
   main.init_numa();
 
   if (g_conf()->daemonize) {
     global_init_daemonize(g_ceph_context);
   }
+  // 初始化超时保护：超过 rgw_init_timeout 没起来就报错退出。
   ceph::mutex mutex = ceph::make_mutex("main");
   SafeTimer init_timer(g_ceph_context, mutex);
   init_timer.init();
@@ -151,6 +164,7 @@ int main(int argc, char *argv[])
     return -r;
   }
 
+  // 初始化各 API 模块（S3/Swift/admin 等）及周边（LDAP/日志/trace/lua/dedup）。
   main.cond_init_apis();
 
   mutex.lock();
@@ -165,6 +179,7 @@ int main(int argc, char *argv[])
 #ifdef WITH_RADOSGW_RADOS
   main.init_dedup();
 #endif
+  // 重点调用：第二阶段前端初始化——绑定端口，开始接收 HTTP 请求。
   r = main.init_frontends2(nullptr /* RGWLib */);
   if (r != 0) {
     derr << "ERROR:  initialize frontend fail, r = " << r << dendl;
@@ -178,10 +193,12 @@ int main(int argc, char *argv[])
   }
 #endif
 
+  // 主线程阻塞等退出信号（SIGTERM/SIGINT 等）。
   rgw::signal::wait_shutdown();
 
   derr << "shutting down" << dendl;
 
+  // 信号处理器善后 + 服务有序关停。
   const auto finalize_async_signals = []() {
     unregister_async_signal_handler(SIGHUP, rgw::signal::sighup_handler);
     unregister_async_signal_handler(SIGTERM, rgw::signal::handle_sigterm);

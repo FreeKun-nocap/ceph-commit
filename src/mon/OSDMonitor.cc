@@ -3524,6 +3524,10 @@ void OSDMonitor::set_default_laggy_params(int target_osd)
 
 // boot --
 
+/**
+ * boot 请求的只读校验：权限/fsid/版本兼容/身份冲突等一票否决项检查，
+ * 全部通过才 return false 进入 prepare_boot 写提案。
+ */
 bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -3531,6 +3535,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
   int from = m->get_orig_source_inst().name.num();
 
   // check permissions, ignore if failed (no response expected)
+  // 无会话/权限不足：忽略。
   MonSession *session = op->get_session();
   if (!session)
     goto ignore;
@@ -3540,12 +3545,14 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
     goto ignore;
   }
 
+  // fsid 不符：不是本集群的 OSD。
   if (m->sb.cluster_fsid != mon.monmap->fsid) {
     dout(0) << "preprocess_boot on fsid " << m->sb.cluster_fsid
 	    << " != " << mon.monmap->fsid << dendl;
     goto ignore;
   }
 
+  // 地址为空白：无法联系，拒绝。
   if (m->get_orig_source_inst().addr.is_blank_ip()) {
     dout(0) << "preprocess_boot got blank addr for " << m->get_orig_source_inst() << dendl;
     goto ignore;
@@ -3554,6 +3561,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
   ceph_assert(m->get_orig_source_inst().name.is_osd());
 
   // lower bound of N-2
+  // 版本下限：不接受太老的 OSD（至少 Reef 特性）。
   if (!HAVE_FEATURE(m->osd_features, SERVER_REEF)) {
     mon.clog->info() << "disallowing boot of OSD "
 		     << m->get_orig_source_inst()
@@ -3562,6 +3570,8 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
   }
 
   // make sure osd versions do not span more than 3 releases
+  // 版本跨度限制：集群 require_osd_release 还太低时，不许过新的 OSD 先进图
+  //（防止一次跨越超过 3 个大版本，保证升级路径可控）。
   if (HAVE_FEATURE(m->osd_features, SERVER_SQUID) &&
       osdmap.require_osd_release < ceph_release_t::quincy) {
     mon.clog->info() << "disallowing boot of squid+ OSD "
@@ -3578,6 +3588,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
   }
 
   // See crimson/osd/osd.cc: OSD::_send_boot
+  // crimson-osd 需集群显式 allow_crimson 才放行（标注不稳定）。
   if (auto type_iter = m->metadata.find("osd_type");
       type_iter != m->metadata.end()) {
     const auto &otype = type_iter->second;
@@ -3602,6 +3613,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
     }
   }
 
+  // stretch 模式要求 OSD 具备对应特性。
   if (osdmap.stretch_mode_enabled &&
       !(m->osd_features & CEPH_FEATUREMASK_STRETCH_MODE)) {
     mon.clog->info() << "disallowing boot of OSD "
@@ -3611,6 +3623,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
   }
 
   // already booted?
+  // 重复 boot（已 up 且地址一致）：直接回执已 boot，不走提案。
   if (osdmap.is_up(from) &&
       osdmap.get_addrs(from).legacy_equals(m->get_orig_source_addrs()) &&
       osdmap.get_cluster_addrs(from).legacy_equals(m->cluster_addrs)) {
@@ -3622,6 +3635,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
     return true;
   }
 
+  // 身份冲突：同 id 但 osd_fsid 不同（换过盘/冒名），拒绝。
   if (osdmap.exists(from) &&
       !osdmap.get_uuid(from).is_zero() &&
       osdmap.get_uuid(from) != m->sb.osd_fsid) {
@@ -3632,6 +3646,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
     goto ignore;
   }
 
+  // 过期消息（比上次 up_from 还旧）：回新地图让对方向前看。
   if (osdmap.exists(from) &&
       osdmap.get_info(from).up_from > m->version &&
       osdmap.get_most_recent_addrs(from).legacy_equals(
@@ -3642,12 +3657,14 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
   }
 
   // noup?
+  // NOUP 标志未清：暂不许上线，回新地图。
   if (!can_mark_up(from)) {
     dout(7) << "preprocess_boot ignoring boot from " << m->get_orig_source_inst() << dendl;
     send_latest(op, m->sb.current_epoch+1);
     return true;
   }
 
+  // 全部通过：进 prepare_boot 写提案。
   dout(10) << "preprocess_boot from " << m->get_orig_source_inst() << dendl;
   return false;
 
@@ -3655,6 +3672,13 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
   return true;
 }
 
+/**
+ * boot 提案生成：把"新 OSD 进图/换址重进"写进 pending_inc。
+ *
+ * 三分支：已 up 先标 down 等重试；已在提案中等重试；
+ * 正常路径写四组地址、元数据、laggy 统计和 auto-mark-in 权重，
+ * 提案通过后经 C_Booted 回执 _booted()。
+ */
 bool OSDMonitor::prepare_boot(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -3671,17 +3695,21 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
   int from = m->get_orig_source().num();
 
   // does this osd exist?
+  // id 超出地图容量：拒绝。
   if (from >= osdmap.get_max_osd()) {
     dout(1) << "boot from osd." << from << " >= max_osd "
 	    << osdmap.get_max_osd() << dendl;
     return false;
   }
 
+  // 算出该 OSD 的当前状态（把本提案里已有的翻转也算上）。
   int oldstate = osdmap.exists(from) ? osdmap.get_state(from) : CEPH_OSD_NEW;
   if (pending_inc.new_state.count(from))
     oldstate ^= pending_inc.new_state[from];
 
   // already up?  mark down first?
+  // 分支一：还挂着 up 但地址已变（重启换了地址）——
+  // 先在同一提案里标 down，等提案完成重试时它已是 down，走分支三。
   if (osdmap.is_up(from)) {
     dout(7) << __func__ << " was up, first marking down osd." << from << " "
 	    << osdmap.get_addrs(from) << dendl;
@@ -3694,16 +3722,20 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
     if (pending_inc.new_state.count(from) == 0 ||
 	(pending_inc.new_state[from] & CEPH_OSD_UP) == 0) {
       // mark previous guy down
+      // 标 down（翻 UP 位）。
       pending_inc.new_state[from] = CEPH_OSD_UP;
     }
+    // 等本提案提交后重试（届时走分支三标 up）。
     wait_for_finished_proposal(op, new C_RetryMessage(this, op));
   } else if (pending_inc.new_up_client.count(from)) {
     // already prepared, just wait
+    // 分支二：本提案里已标过 up，只等提交。
     dout(7) << __func__ << " already prepared, waiting on "
 	    << m->get_orig_source_addr() << dendl;
     wait_for_finished_proposal(op, new C_RetryMessage(this, op));
   } else {
     // mark new guy up.
+    // 分支三：正式标 up——四组地址写入增量。
     pending_inc.new_up_client[from] = m->get_orig_source_addrs();
     pending_inc.new_up_cluster[from] = m->cluster_addrs;
     pending_inc.new_hb_back_up[from] = m->hb_back_addrs;
@@ -3735,10 +3767,12 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
     // metadata
     bufferlist osd_metadata;
     encode(m->metadata, osd_metadata);
+    // 硬件/路径等元数据登记（pending_metadata，随提案生效）。
     pending_metadata[from] = osd_metadata;
     pending_metadata_rm.erase(from);
 
     // adjust last clean unmount epoch?
+    // 用 superblock 的干净卸载区间更新 last_clean（更"干净"的重启证据）。
     const osd_info_t& info = osdmap.get_info(from);
     dout(10) << " old osd_info: " << info << dendl;
     if (m->sb.mounted > info.last_clean_begin ||
@@ -3755,6 +3789,8 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
 	pair<epoch_t,epoch_t>(begin, end);
     }
 
+    // 更新 laggy 统计（osd_xinfo）：正常启动衰减 laggy 概率，
+    // 带 boot_epoch 的重启则累计 laggy 间隔——供 down/out 决策参考。
     if (pending_inc.new_xinfo.count(from) == 0)
       pending_inc.new_xinfo[from] = osdmap.osd_xinfo[from];
     osd_xinfo_t& xi = pending_inc.new_xinfo[from];
@@ -3780,6 +3816,7 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
       dout(10) << " laggy, now xi " << xi << dendl;
     }
 
+    // 记录该 OSD 支持的特性集。
     // set features shared by the osd
     if (m->osd_features)
       xi.features = m->osd_features;
@@ -3787,6 +3824,8 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
       xi.features = m->get_connection()->get_features();
 
     // mark in?
+    // 按配置自动标 in（恢复权重）：AUTOOUT/NEW 状态或总是自动 in 时，
+    // 把权重写进 new_weight（受 NOIN 标志限制）。
     if ((g_conf()->mon_osd_auto_mark_auto_out_in &&
 	 (oldstate & CEPH_OSD_AUTOOUT)) ||
 	(g_conf()->mon_osd_auto_mark_new_in && (oldstate & CEPH_OSD_NEW)) ||
@@ -3805,11 +3844,15 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
     }
 
     // wait
+    // 重点调用：等本提案提交后回调 C_Booted -> _booted() 回执该 OSD 已进图。
     wait_for_finished_proposal(op, new C_Booted(this, op));
   }
   return true;
 }
 
+/**
+ * boot 提案通过后的回执：记日志并给该 OSD 发最新地图（含把它标 up 的新图）。
+ */
 void OSDMonitor::_booted(MonOpRequestRef op, bool logit)
 {
   op->mark_osdmon_event(__func__);
@@ -3822,6 +3865,7 @@ void OSDMonitor::_booted(MonOpRequestRef op, bool logit)
 		      << " boot";
   }
 
+  // 重点调用：从它知道的版本起发地图，推动它进入正常收图流程。
   send_latest(op, m->sb.current_epoch+1);
 }
 

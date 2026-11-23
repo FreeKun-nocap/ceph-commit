@@ -7363,9 +7363,14 @@ bool OSD::_is_healthy()
   return true;
 }
 
+/**
+ * 组装并发送 MOSDBoot 申请进地图：收集四组地址、补全未知地址，
+ * 附上硬件/路径元数据后报给 mon，转入 BOOTING 等 mon 裁决。
+ */
 void OSD::_send_boot()
 {
   dout(10) << "_send_boot" << dendl;
+  // 四组地址：client（front）/cluster（back）/心跳前后两个通道。
   Connection *local_connection =
     cluster_messenger->get_loopback_connection().get();
   entity_addrvec_t client_addrs = client_messenger->get_myaddrs();
@@ -7376,11 +7381,13 @@ void OSD::_send_boot()
 	   << ", hb_back_addrs " << hb_back_server_messenger->get_myaddrs()
 	   << ", hb_front_addrs " << hb_front_server_messenger->get_myaddrs()
 	   << dendl;
+  // 未显式配置的地址默认跟随（cluster 跟 client、心跳跟对应侧）。
   if (cluster_messenger->set_addr_unknowns(client_addrs)) {
     dout(10) << " assuming cluster_addrs match client_addrs "
 	     << client_addrs << dendl;
     cluster_addrs = cluster_messenger->get_myaddrs();
   }
+  // 各 messenger 的本地回环连接补建会话。
   if (auto session = local_connection->get_priv(); !session) {
     cluster_messenger->ms_deliver_handle_fast_connect(local_connection);
   }
@@ -7406,8 +7413,10 @@ void OSD::_send_boot()
   // we now know what our front and back addrs will be, and we are
   // about to tell the mon what our metadata (including numa bindings)
   // are, so now is a good time!
+  // 地址已定，上报元数据前先做 NUMA 亲和绑定。
   set_numa_affinity();
 
+  // 组装 boot 消息：superboot、心跳地址、支持的特性集。
   cluster_addrs = cluster_messenger->get_myaddrs(); // honor background updates
   entity_addrvec_t hb_back_addrs = hb_back_server_messenger->get_myaddrs();
   entity_addrvec_t hb_front_addrs = hb_front_server_messenger->get_myaddrs();
@@ -7420,8 +7429,11 @@ void OSD::_send_boot()
 	   << ", hb_back_addrs " << hb_back_addrs
 	   << ", hb_front_addrs " << hb_front_addrs
 	   << dendl;
+  // 重点调用：附上硬件/磁盘/版本等元数据（mon 记入 osd_xinfo）。
   _collect_metadata(&mboot->metadata);
+  // 重点调用：发给 mon（mon 侧 preprocess_boot/prepare_boot 裁决进图）。
   monc->send_mon_message(mboot);
+  // 转入 BOOTING：等 mon 在新 OSDMap 里把我标 up。
   set_state(STATE_BOOTING);
 }
 
