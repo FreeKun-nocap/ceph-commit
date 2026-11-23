@@ -542,6 +542,10 @@ class AsioFrontend {
   }
 
   int init();
+  /**
+   * 空实现：beast 前端在 init() 里已 spawn accept 协程并启动 io_context 工作线程，
+   * 此处仅为满足 RGWFrontend 的 init/run/stop 生命周期接口。
+   */
   int run() {
     return 0;
   }
@@ -635,16 +639,23 @@ static int drop_privileges(CephContext *ctx)
   return 0;
 }
 
+/**
+ * beast 前端真正的启动点：解析前端参数、SSL 初始化、逐端口 bind/listen，
+ * 并为每个监听器 spawn accept 协程开始接收 HTTP 连接。
+ *
+ */
 int AsioFrontend::init()
 {
   boost::system::error_code ec;
   auto& config = conf->get_config_map();
 
+  // URI 前缀（反代子路径部署用）。
   if (auto i = config.find("prefix"); i != config.end()) {
     uri_prefix = i->second;
   }
 
 // Setting global timeout
+  // 请求超时上限（request_timeout_ms）。
   auto timeout = config.find("request_timeout_ms");
   if (timeout != config.end()) {
     auto timeout_number = ceph::parse<uint64_t>(timeout->second);
@@ -657,6 +668,7 @@ int AsioFrontend::init()
     }
   }
 
+  // HTTP 头大小上限（不超过解析缓冲区）。
   auto max_header_size = config.find("max_header_size");
   if (max_header_size != config.end()) {
     auto limit = ceph::parse<uint64_t>(max_header_size->second);
@@ -674,6 +686,7 @@ int AsioFrontend::init()
   }
 
 #ifdef WITH_RADOSGW_BEAST_OPENSSL
+  // SSL 初始化（https 支持）并启动证书热更新定时器。
   int r = ssl_init();
   if (r < 0) {
     return r;
@@ -731,6 +744,7 @@ int AsioFrontend::init()
   }
   bool socket_bound = false;
   // start listeners
+  // 逐监听器：open ->（可选 v6_only/reuse_port）-> bind -> listen。
   for (auto& l : listeners) {
     l.acceptor.open(l.endpoint.protocol(), ec);
     if (ec) {
@@ -788,6 +802,7 @@ int AsioFrontend::init()
     l.acceptor.listen(max_connection_backlog);
 
     // spawn a cancellable coroutine to the run the accept loop
+    // 重点调用：spawn 可取消的 accept 协程——每来一个连接就 on_accept 分发。
     boost::asio::spawn(context,
       [this, &l] (boost::asio::yield_context yield) mutable {
         accept(l, yield);
@@ -802,6 +817,7 @@ int AsioFrontend::init()
     return -EINVAL;
   }
 
+  // 端口已绑定，执行延迟的降权（main 里 DEFER_DROP_PRIVILEGES 的兑现）。
   return drop_privileges(ctx());
 }
 
@@ -1356,8 +1372,13 @@ int RGWAsioFrontend::init()
   return impl->init();
 }
 
+/**
+ * 启动 beast 前端：转发给 Impl（AsioFrontend）的 run()——
+ * 绑定端口并起 accept 循环接收 HTTP 连接。
+ */
 int RGWAsioFrontend::run()
 {
+  // 重点调用：实际逻辑在 AsioFrontend::run()。
   return impl->run();
 }
 

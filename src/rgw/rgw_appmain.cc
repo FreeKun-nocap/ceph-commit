@@ -95,9 +95,14 @@ OpsLogFile* rgw::AppMain::ops_log_file;
 rgw::AppMain::AppMain(const DoutPrefixProvider* dpp) : dpp(dpp), context_pool_holder(dpp) {}
 rgw::AppMain::~AppMain() = default;
 
+/**
+ * 前端初始化第一阶段：解析 rgw_frontends 配置，创建各前端的配置对象
+ *（beast/civetweb），此阶段只构造不启动，端口绑定留给 init_frontends2。
+ */
 void rgw::AppMain::init_frontends1(bool nfs) 
 {
   this->nfs = nfs;
+  // 解析配置：逗号分隔的前端列表（如 "beast port=80"）。
   std::string fe_key = (nfs) ? "rgw_nfs_frontends" : "rgw_frontends";
   std::vector<std::string> frontends;
   std::string rgw_frontends_str = g_conf().get_val<string>(fe_key);
@@ -105,6 +110,7 @@ void rgw::AppMain::init_frontends1(bool nfs)
   get_str_vec(rgw_frontends_str, ",", frontends);
 
   /* default frontends */
+  // 未配置时默认用 beast 前端（nfs 模式默认 rgw-nfs）。
   if (nfs) {
     const auto is_rgw_nfs = [](const auto& s){return s == "rgw-nfs";};
     if (std::find_if(frontends.begin(), frontends.end(), is_rgw_nfs) == frontends.end()) {
@@ -117,6 +123,7 @@ void rgw::AppMain::init_frontends1(bool nfs)
   }
 
   for (auto &f : frontends) {
+    // 标记 HTTP 前端存在；beast 的 port= 写法做常见笔误告警。
     if (f.find("beast") != string::npos) {
       have_http_frontend = true;
       if (f.find("port") != string::npos) {
@@ -136,6 +143,7 @@ void rgw::AppMain::init_frontends1(bool nfs)
       }
     } /* fe !beast */
 
+    // 解析单个前端的参数串（framework/port/ssl 等）并登记。
     RGWFrontendConfig *config = new RGWFrontendConfig(f);
     int r = config->init();
     if (r < 0) {
@@ -402,9 +410,16 @@ void rgw::AppMain::init_opslog()
   env.olog.reset(olog_manifold);
 } /* init_opslog */
 
+/**
+ * 前端初始化第二阶段：创建并启动各前端（bind 端口、起线程收 HTTP 请求）。
+ *
+ * 同时组装请求处理环境（REST 路由/鉴权策略/限流），
+ * 并挂 multisite realm 监听响应配置变更。
+ */
 int rgw::AppMain::init_frontends2(RGWLib* rgwlib)
 {
   int r{0};
+  // 各前端框架的默认参数表（rgw_frontend_defaults），后合并进用户配置。
   vector<string> frontends_def;
   std::string frontend_defs_str =
     g_conf().get_val<string>("rgw_frontend_defaults");
@@ -426,6 +441,7 @@ int rgw::AppMain::init_frontends2(RGWLib* rgwlib)
 
   /* Initialize the registry of auth strategies which will coordinate
    * the dynamic reconfiguration. */
+  // 鉴权策略注册表（含多租户隐式上下文，支持动态重配）。
   implicit_tenant_context.reset(new rgw::auth::ImplicitTenants{g_conf()});
   g_conf().add_observer(implicit_tenant_context.get());
 
@@ -433,13 +449,16 @@ int rgw::AppMain::init_frontends2(RGWLib* rgwlib)
   rgw_tools_init(dpp, dpp->get_cct());
 
   /* Header custom behavior */
+  // 自定义 HTTP 头记录（rgw_log_http_headers）。
   rest.register_x_headers(g_conf()->rgw_log_http_headers);
 
+  // dmclock 请求调度 + 限流器（启动限流线程）。
   sched_ctx.reset(new rgw::dmclock::SchedulerCtx{dpp->get_cct()});
   ratelimiter.reset(new ActiveRateLimiter{dpp->get_cct()});
   ratelimiter->start();
 
   // initialize RGWProcessEnv
+  // 组装请求处理环境：REST 路由、鉴权策略、限流器注入。
   env.rest = &rest;
   env.auth_registry = rgw::auth::StrategyRegistry::create(
       dpp->get_cct(), *implicit_tenant_context, env.driver);
@@ -490,6 +509,7 @@ int rgw::AppMain::init_frontends2(RGWLib* rgwlib)
     }
 
     dout(0) << "starting handler: " << fiter->first << dendl;
+    // 重点调用：init 完成资源准备，run 绑定端口并起线程开始收请求。
     int r = fe->init();
     if (r < 0) {
       derr << "ERROR: failed initializing frontend" << dendl;
@@ -504,6 +524,7 @@ int rgw::AppMain::init_frontends2(RGWLib* rgwlib)
     fes.push_back(fe);
   }
 
+  // 注册到 mgr 的 service map（对外可见本实例）。
   std::string daemon_type = (nfs) ? "rgw-nfs" : "rgw";
   r = env.driver->register_to_service_map(dpp, daemon_type, service_map_meta);
   if (r < 0) {
@@ -515,6 +536,7 @@ int rgw::AppMain::init_frontends2(RGWLib* rgwlib)
   if (env.driver->get_name() == "rados") {
     // add a watcher to respond to realm configuration changes
     // if we're part of a realm, add a watcher to respond to configuration changes
+    // multisite：监听 realm 配置变更（zone period 推送、热重载配置时暂停前端）。
     if (const auto& realm = env.site->get_realm(); realm) {
       realm_watcher = env.cfgstore->create_realm_watcher(dpp, null_yield, *realm);
     }
