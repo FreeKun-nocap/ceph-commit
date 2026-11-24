@@ -248,6 +248,10 @@ std::ostream& operator<<(std::ostream& out, const log_apache_time& a) {
 
 using SharedMutex = ceph::async::SharedMutex<boost::asio::any_io_executor>;
 
+/**
+ * 单连接 HTTP 处理循环（支持 keep-alive 多请求复用）：
+ * 解析请求头 -> 组装 IO 装饰链 -> process_request 处理 -> 访问日志。
+ */
 template <typename Stream>
 void handle_connection(boost::asio::io_context& context,
                        RGWProcessEnv& env, Stream& stream,
@@ -260,20 +264,24 @@ void handle_connection(boost::asio::io_context& context,
                        boost::asio::yield_context yield)
 {
   // don't impose a limit on the body, since we read it in pieces
+  // body 不限长：请求体是分片流式读的（大对象上传不缓冲全量）。
   static constexpr size_t body_limit = std::numeric_limits<size_t>::max();
 
   auto cct = env.driver->ctx();
 
   // read messages from the stream until eof
+  // 每轮处理一个 HTTP 请求；keep-alive 时循环继续。
   for (;;) {
     // configure the parser
     rgw::asio::parser_type parser;
     parser.header_limit(header_limit);
     parser.body_limit(body_limit);
+    // 带超时地解析请求头。
     timeout.start();
     // parse the header
     http::async_read_header(stream, buffer, parser, yield[ec]);
     timeout.cancel();
+    // 连接层结束/重置：正常退出。
     if (ec == boost::asio::error::connection_reset ||
         ec == boost::asio::error::bad_descriptor ||
         ec == boost::asio::error::operation_aborted ||
@@ -286,6 +294,7 @@ void handle_connection(boost::asio::io_context& context,
     }
     auto& message = parser.get();
     if (ec) {
+      // 报文本身非法：回 400 后结束。
       ldout(cct, 1) << "failed to read header: " << ec.message() << dendl;
       http::response<http::empty_body> response;
       response.result(http::status::bad_request);
@@ -329,6 +338,8 @@ void handle_connection(boost::asio::io_context& context,
       if (cct->_conf->rgw_beast_enable_async) {
         y = optional_yield{yield};
       }
+      // IO 装饰链：底层 StreamIO（beast 流适配）→ 长度控制 → 分块 →
+      // 缓冲 → 重排序，包装成 RGWRestfulIO 给上层统一读写接口。
       StreamIO real_client{cct, stream, timeout, parser, y, buffer,
                            is_ssl, local_endpoint, remote_endpoint};
 
@@ -352,6 +363,7 @@ void handle_connection(boost::asio::io_context& context,
       string user = "-";
       const auto started = ceph::coarse_real_clock::now();
       ceph::coarse_real_clock::duration latency{};
+      // 重点调用：请求处理主入口（鉴权/REST 路由/RGWOp 执行，rgw_process.cc）。
       process_request(env, &req, uri_prefix, &client, y,
                       scheduler, &user, &latency, &http_ret);
 
@@ -370,11 +382,13 @@ void handle_connection(boost::asio::io_context& context,
 
       // process_request() can't distinguish between connection errors and
       // http/s3 errors, so check StreamIO for fatal connection errors
+      // 连接层致命错误：结束连接（HTTP 错误不影响 keep-alive）。
       ec = real_client.get_fatal_error_code();
       if (ec) {
         return;
       }
 
+      // 不支持 keep-alive：结束。
       if (!real_client.keep_alive()) {
         return;
       }
@@ -382,6 +396,7 @@ void handle_connection(boost::asio::io_context& context,
 
     // if we failed before reading the entire message, discard any remaining
     // bytes before reading the next
+    // keep-alive 复用：把上一请求没读完的 body 丢弃，才能解析下一个请求。
     while (!parser.is_done()) {
       static std::array<char, 1024*1024> discard_buffer;
 
@@ -642,7 +657,6 @@ static int drop_privileges(CephContext *ctx)
 /**
  * beast 前端真正的启动点：解析前端参数、SSL 初始化、逐端口 bind/listen，
  * 并为每个监听器 spawn accept 协程开始接收 HTTP 连接。
- *
  */
 int AsioFrontend::init()
 {
@@ -1166,18 +1180,28 @@ int AsioFrontend::ssl_reload_timer_start() {
 }
 #endif // WITH_RADOSGW_BEAST_OPENSSL
 
+/**
+ * accept 协程主循环：逐个接收 TCP 连接并交 on_accept 处理。
+ *
+ * 可被 cancellation_signal 取消（stop/pause 时）；
+ * 系统资源耗尽类错误退避重试，其他错误终止循环。
+ */
 void AsioFrontend::accept(Listener& l, boost::asio::yield_context yield)
 {
   for (;;) {
+    // 异步等下一个连接，落在 l.socket 上；yield 让出协程不阻塞线程。
     boost::system::error_code ec;
     l.acceptor.async_accept(l.socket, yield[ec]);
 
     if (!l.acceptor.is_open()) {
+      // 套接字已关闭：停止。
       return;
     } else if (ec == boost::asio::error::operation_aborted) {
+      // 被取消信号打断：停止。
       return;
     } else if (ec) {
       ldout(ctx(), 1) << "accept failed: " << ec.message() << dendl;
+      // 资源暂时耗尽（fd/内存/缓冲区）：指数退避后重试，不放弃监听。
       if (ec == boost::system::errc::too_many_files_open ||
           ec == boost::system::errc::too_many_files_open_in_system ||
           ec == boost::system::errc::no_buffer_space ||
@@ -1186,21 +1210,28 @@ void AsioFrontend::accept(Listener& l, boost::asio::yield_context yield)
         backoff.backoff_sleep(yield);
         continue;
       }
+      // 其他错误：终止 accept。
       ldout(ctx(), 0) << "accept stopped due to error: " << ec.message() << dendl;
       return;
     }
 
+    // 成功：清退避计数，交 on_accept 分发该连接（每个连接再 spawn 处理协程）。
     backoff.reset();
     on_accept(l, std::move(l.socket));
   }
 }
 
+/**
+ * 接到连接后为其 spawn 处理协程：按端口决定 SSL 握手或直接解析 HTTP，
+ * 最终交 handle_connection 完成请求处理。
+ */
 void AsioFrontend::on_accept(Listener& l, tcp::socket stream)
 {
   boost::system::error_code ec;
   stream.set_option(tcp::no_delay(l.use_nodelay), ec);
 
   // spawn a coroutine to handle the connection
+  // 每连接一个协程（不占满工作线程），按端口分 SSL/明文两条路径。
 #ifdef WITH_RADOSGW_BEAST_OPENSSL
   if (l.use_ssl) {
 #ifdef __cpp_lib_atomic_shared_ptr
@@ -1216,6 +1247,7 @@ void AsioFrontend::on_accept(Listener& l, tcp::socket stream)
         boost::asio::ssl::stream<tcp::socket&> stream{conn->socket, *ssl_ctx};
         auto timeout = timeout_timer{context.get_executor(), request_timeout, conn};
         // do ssl handshake
+        // 带超时保护的 TLS 握手（客户端卡住不握手也不能泄漏连接）。
         boost::system::error_code ec;
         timeout.start();
         auto bytes = stream.async_handshake(ssl::stream_base::server,
@@ -1226,6 +1258,7 @@ void AsioFrontend::on_accept(Listener& l, tcp::socket stream)
           return;
         }
         conn->buffer.consume(bytes);
+        // 重点调用：HTTP 解析 + 请求处理主循环（内部调 process_request）。
         handle_connection(context, env, stream, timeout, header_limit,
                           conn->buffer, true, pause_mutex, scheduler.get(),
                           uri_prefix, ec, yield);
@@ -1243,6 +1276,7 @@ void AsioFrontend::on_accept(Listener& l, tcp::socket stream)
 #else
   {
 #endif // WITH_RADOSGW_BEAST_OPENSSL
+    // 明文路径：同上，跳过握手直接处理 HTTP。
     boost::asio::spawn(make_strand(context), std::allocator_arg, make_stack_allocator(),
       [this, s=std::move(stream)] (boost::asio::yield_context yield) mutable {
         auto conn = boost::intrusive_ptr{new Connection(std::move(s))};
