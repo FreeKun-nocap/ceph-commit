@@ -2573,9 +2573,16 @@ static inline void rgw_cond_decode_objtags(
   }
 }
 
+/**
+ * 读取对象（GET/HEAD object、gettorrent 都走这里）。
+ * 大致套路：先解析请求参数和条件 -> 让 sal 层去 RADOS 读 -> 数据流经一串过滤器
+ * （lua/解压/解密等）加工 -> 边读边写回给客户端。
+ */
 void RGWGetObj::execute(optional_yield y)
 {
   bufferlist bl;
+  // 读的时候顺手把对象的 GC 往后推一推（推迟最小等待时间的一半），
+  // 免得正读到一半对象被回收删掉了。
   gc_invalidate_time = ceph_clock_now();
   gc_invalidate_time += (s->cct->_conf->rgw_gc_obj_min_wait / 2);
 
@@ -2583,6 +2590,8 @@ void RGWGetObj::execute(optional_yield y)
   int64_t ofs_x = 0, end_x = 0;
   bool encrypted = false;
 
+  // 过滤器链：从 RADOS 读出来的数据要依次穿过这些 filter 才发给客户端。
+  // 默认终点是 cb，它负责把数据真正写进响应。
   RGWGetObj_CB cb(this);
   RGWGetObj_Filter* filter = (RGWGetObj_Filter *)&cb;
   boost::optional<RGWGetObj_Decompress> decompress;
@@ -2593,20 +2602,25 @@ void RGWGetObj::execute(optional_yield y)
   std::unique_ptr<RGWGetObj_Filter> run_lua;
   map<string, bufferlist>::iterator attr_iter;
 
+  // 监控用的计数器。
   auto counters = rgw::op_counters::get(s);
   rgw::op_counters::inc(counters, l_rgw_op_get_obj, 1);
 
+  // 拿到 sal 层的"读对象操作"对象，后面真正的读全靠它。
   std::unique_ptr<rgw::sal::Object::ReadOp> read_op(s->object->get_read_op());
   std::string etag;
 
+  // 解析请求参数（range、if-match 之类）。
   op_ret = get_params(y);
   if (op_ret < 0)
     goto done_err;
 
+  // 公共初始化：解析 range 字符串、If-Modified/If-Unmodified 时间条件。
   op_ret = init_common();
   if (op_ret < 0)
     goto done_err;
 
+  // 把条件参数都塞给读操作，让底层读的时候自己判断要不要返回数据。
   read_op->params.mod_ptr = mod_ptr;
   read_op->params.unmod_ptr = unmod_ptr;
   read_op->params.high_precision_time = s->system_request; /* system request need to use high precision time */
@@ -2619,11 +2633,14 @@ void RGWGetObj::execute(optional_yield y)
     read_op->params.part_num = &*multipart_part_num;
   }
 #ifdef WITH_RADOSGW_D4N
+  // D4N（本地缓存加速）场景：告诉对象"这是缓存读取请求"。
   if (s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST") && (g_conf().get_val<std::string>("rgw_filter") == "d4n")) {
     dynamic_cast<rgw::sal::D4NFilterObject*>(s->object.get())->set_cache_request();
   }
 #endif
 
+  // 重点调用：让底层先把对象"准备好"——发一次 RADOS 读拿到元数据和 attrs。
+  // 注意这里不会把对象内容全读回来，真正读 body 在后面的 iterate。
   op_ret = read_op->prepare(s->yield, this);
   version_id = s->object->get_instance();
   s->obj_size = s->object->get_size();
@@ -2633,16 +2650,20 @@ void RGWGetObj::execute(optional_yield y)
     goto done_err;
 
   /* STAT ops don't need data, and do no i/o */
+  // HEAD 请求只要元数据：上面已经拿到了，直接返回，不读数据。
   if (get_type() == RGW_OP_STAT_OBJ) {
     return;
   }
+  // 内部"只认证、不要数据"的请求：也到此为止。
   if (s->info.env->exists("HTTP_X_RGW_AUTH")) {
     op_ret = 0;
     goto done_err;
   }
   /* start gettorrent */
+  // 取 .torrent 文件：分片信息就存在 attrs 里，直接读出来发回去。
   if (get_torrent) {
     attr_iter = attrs.find(RGW_ATTR_CRYPT_MODE);
+    // SSE-C 加密的对象做不了 torrent（客户端没密钥算不出分片校验）。
     if (attr_iter != attrs.end() && attr_iter->second.to_str() == "SSE-C-AES256") {
       ldpp_dout(this, 0) << "ERROR: torrents are not supported for objects "
           "encrypted with SSE-C" << dendl;
@@ -2667,6 +2688,7 @@ void RGWGetObj::execute(optional_yield y)
   /* end gettorrent */
 
   // run lua script on decompressed and decrypted data - first filter runs last
+  // 配了 lua 脚本的话套一层 filter：数据解压解密后再交给脚本处理。
   op_ret = get_lua_filter(&run_lua, filter);
   if (run_lua != nullptr) {
     filter = run_lua.get();
@@ -2688,6 +2710,7 @@ void RGWGetObj::execute(optional_yield y)
 #endif
 
 
+  // 看对象是不是压缩过的，读出来要解压。
   op_ret = rgw_compression_info_from_attrset(attrs, need_decompress, cs_info);
   if (op_ret < 0) {
     ldpp_dout(this, 0) << "ERROR: failed to decode compression info, cannot decompress" << dendl;
@@ -2697,8 +2720,11 @@ void RGWGetObj::execute(optional_yield y)
   // where encryption and compression are combined, compression was applied to
   // the data before encryption. if the system header rgwx-skip-decrypt is
   // present, we have to skip the decompression filter too
+  // 对象是否加密（看有没有加密模式属性）。
   encrypted = attrs.count(RGW_ATTR_CRYPT_MODE);
 
+  // 压缩过的对象：套上解压 filter，并把对外可见的大小改回原始大小。
+  // （加密对象要跳过解密时，也别解压了——压缩是在加密之前做的，层序要对）
   if (need_decompress && (!encrypted || !skip_decrypt)) {
     s->obj_size = cs_info.orig_size;
     s->object->set_obj_size(cs_info.orig_size);
@@ -2706,8 +2732,10 @@ void RGWGetObj::execute(optional_yield y)
     filter = &*decompress;
   }
 
+  // 跨区域复制状态（响应头里告诉客户端复制进度）。
   handle_replication_status_header(this, y, attrs, s, lastmod);
 
+  // 复制追踪：如果这个对象已经复制到过我们这，就别重复传了，直接回 304。
   attr_iter = attrs.find(RGW_ATTR_OBJ_REPLICATION_TRACE);
   if (attr_iter != attrs.end()) {
     try {
@@ -2726,6 +2754,7 @@ void RGWGetObj::execute(optional_yield y)
   }
 
   if (get_type() == RGW_OP_GET_OBJ && get_data) {
+    // 云分层对象（数据在外部云上）：先确保它恢复到了本地。
     std::optional<uint64_t> days;
     op_ret = handle_cloudtier_obj(s, this, driver, attrs, sync_cloudtiered, days, true, y);
     if (op_ret < 0) {
@@ -2748,6 +2777,7 @@ void RGWGetObj::execute(optional_yield y)
     }
   }
 
+  // 用户自定义 manifest（swift 分段上传那类）：按清单逐个读分片拼起来。
   attr_iter = attrs.find(RGW_ATTR_USER_MANIFEST);
   if (attr_iter != attrs.end() && !skip_manifest) {
     op_ret = handle_user_manifest(attr_iter->second.c_str(), y);
@@ -2759,6 +2789,7 @@ void RGWGetObj::execute(optional_yield y)
     return;
   }
 
+  // SLO（大对象）manifest：同样按清单读分片处理。
   attr_iter = attrs.find(RGW_ATTR_SLO_MANIFEST);
   if (attr_iter != attrs.end() && !skip_manifest) {
     is_slo = true;
@@ -2772,12 +2803,15 @@ void RGWGetObj::execute(optional_yield y)
   }
 
   // for range requests with obj size 0
+  // 空对象还带了 range：没法满足，直接报范围错误。
   if (range_str && !(s->obj_size)) {
     total_len = 0;
     op_ret = -ERANGE;
     goto done_err;
   }
 
+  // 把请求的 range（可能是 "bytes=0-99" 这种）换算成字节偏移 ofs/end，
+  // 越界之类的问题在这里就被纠正或拒绝。
   op_ret = s->object->range_to_ofs(s->obj_size, ofs, end);
   if (op_ret < 0)
     goto done_err;
@@ -2785,20 +2819,24 @@ void RGWGetObj::execute(optional_yield y)
 
   ofs_x = ofs;
   end_x = end;
+  // 让过滤器链自己修正一下范围（比如压缩/加密后的偏移和原始偏移不一样）。
   filter->fixup_range(ofs_x, end_x);
 
   /* Check whether the object has expired. Swift API documentation
    * stands that we should return 404 Not Found in such case. */
+  // 对象过期了（swift 语义）：当作不存在，回 404。
   if (need_object_expiration() && s->object->is_expired()) {
     op_ret = -ENOENT;
     goto done_err;
   }
 
   /* Decode S3 objtags, if any */
+  // 解出对象的 S3 标签，塞进响应头。
   rgw_cond_decode_objtags(s, attrs);
 
   start = ofs;
 
+  // 加密对象：套上解密 filter（把密文还原成明文再给客户端）。
   attr_iter = attrs.find(RGW_ATTR_MANIFEST);
   op_ret = this->get_decrypt_filter(&decrypt, filter,
                                     attr_iter != attrs.end() ? &(attr_iter->second) : nullptr);
@@ -2811,6 +2849,7 @@ void RGWGetObj::execute(optional_yield y)
   }
 
 
+  // 不要数据（HEAD）或者范围为空：只发响应头，不读 body。
   if (!get_data || ofs > end) {
     send_response_data(bl, 0, 0);
     return;
@@ -2818,17 +2857,21 @@ void RGWGetObj::execute(optional_yield y)
 
   rgw::op_counters::inc(counters, l_rgw_op_get_obj_b, end-ofs);
 
+  // 重点调用：真正去 RADOS 读数据，边读边穿过 filter 链，最后落到 cb 写响应。
   op_ret = read_op->iterate(this, ofs_x, end_x, filter, s->yield);
 
+  // 读完让过滤器收尾（例如解压器刷新残留缓冲）。
   if (op_ret >= 0)
     op_ret = filter->flush();
 
+  // 记录本次读耗时。
   rgw::op_counters::tinc(counters, l_rgw_op_get_obj_lat, s->time_elapsed());
 
   if (op_ret < 0) {
     goto done_err;
   }
 
+  // 数据都发完了，把响应收尾（结束 chunked 编码等）。
   op_ret = send_response_data(bl, 0, 0);
   if (op_ret < 0) {
     goto done_err;
@@ -2836,6 +2879,7 @@ void RGWGetObj::execute(optional_yield y)
   return;
 
 done_err:
+  // 出错就走这里：把错误组织成 HTTP 错误响应发回去。
   send_response_data_error(y);
 }
 
