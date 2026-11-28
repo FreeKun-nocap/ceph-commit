@@ -3704,15 +3704,23 @@ RadosObject::RadosReadOp::RadosReadOp(RadosObject *_source, RGWObjectCtx *_octx)
 	parent_op(&op_target)
 { }
 
+/**
+ * RADOS 读操作的"准备"阶段：不读数据，只把条件参数转给底层，
+ * 发一次读请求拿到对象的元数据（大小/时间/attrs/版本/分片数）。
+ * 上层 RGWGetObj::execute 就靠这些信息算范围、选过滤器。
+ */
 int RadosObject::RadosReadOp::prepare(optional_yield y, const DoutPrefixProvider* dpp)
 {
   uint64_t obj_size;
   ceph::real_time mtime;
 
+  // 上层没给 lastmod 的落点，就用本地变量接，避免空指针。
   if (!params.lastmod) {
     params.lastmod = &mtime;
   }
 
+  // 把 RGWGetObj 设好的条件请求参数（时间戳/ETag 匹配等）原样转给底层读操作，
+  // 由 RADOS 在读的时候判断满不满足条件（不满足会返回 304 之类的错误）。
   parent_op.conds.mod_ptr = params.mod_ptr;
   parent_op.conds.unmod_ptr = params.unmod_ptr;
   parent_op.conds.high_precision_time = params.high_precision_time;
@@ -3720,16 +3728,20 @@ int RadosObject::RadosReadOp::prepare(optional_yield y, const DoutPrefixProvider
   parent_op.conds.mod_pg_ver = params.mod_pg_ver;
   parent_op.conds.if_match = params.if_match;
   parent_op.conds.if_nomatch = params.if_nomatch;
+  // 输出参数：lastmod 回填时间、obj_size 回填大小、
+  // attrs 直接指向 source 对象的 attrs，底层会往里填。
   parent_op.params.lastmod = params.lastmod;
   parent_op.params.target_obj = params.target_obj;
   parent_op.params.part_num = params.part_num;
   parent_op.params.obj_size = &obj_size;
   parent_op.params.attrs = &source->get_attrs();
 
+  // 重点调用：真正发 RADOS 读请求（stat 头对象），拿元数据。
   int ret = parent_op.prepare(y, dpp);
   if (ret < 0)
     return ret;
 
+  // 把拿到的结果回填到 sal 层的对象上，后面 execute 直接用。
   source->set_instance(parent_op.state.obj.key.instance);
   source->set_obj_size(obj_size);
   source->set_mtime(*params.lastmod);

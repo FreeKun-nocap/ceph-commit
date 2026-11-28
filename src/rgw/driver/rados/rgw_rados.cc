@@ -7770,6 +7770,12 @@ int RGWRados::get_part_obj_state(const DoutPrefixProvider* dpp, optional_yield y
   return 0;
 }
 
+/**
+ * 读操作的第一阶段（只拿元数据，不读数据）。
+ * 做的事：把对象状态取出来（存不存在、大小、时间、attrs、分片信息），
+ * 处理"读某个分片"的请求，校验条件请求（If-Match/If-Modified-Since 等），
+ * 最后把结果填给上层。
+ */
 int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *dpp)
 {
   RGWRados *store = source->get_store();
@@ -7780,6 +7786,8 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
 
   map<string, bufferlist>::iterator iter;
 
+  // 要读分片时，判断这次要不要"预取分片自己的头部对象"
+  // （分片数据在单独的对象里，不是在多段上传的头部对象里）。
   bool part_prefetch = false;
   if (params.part_num) {
     // prefetch from the part's head object instead of the multipart head
@@ -7787,12 +7795,15 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
     part_prefetch = std::exchange(sm->state.prefetch_data, false);
   }
 
+  // 重点调用：取对象状态。缓存里有就直接用，没有就去 RADOS stat 一次，
+  // 把 attrs / manifest（数据布局）一起拿回来。
   RGWObjState *astate;
   RGWObjManifest *manifest = nullptr;
   int r = source->get_state(dpp, &astate, &manifest, true, y);
   if (r < 0)
     return r;
 
+  // 从 manifest 推算这个对象一共有几段（多段上传才有，普通对象为 0）。
   if (manifest /* params.parts_count */) {
       RGWObjManifest::obj_iterator end = manifest->obj_end(dpp);
       auto cur_part_id = end.get_cur_part_id();
@@ -7802,17 +7813,21 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
       }
   }
 
+  // 对象不存在：直接说没有。
   if (!astate->exists) {
     return -ENOENT;
   }
 
+  // 把版本跟踪信息回填（上层用它做一致性追踪）。
   if (params.objv_tracker) {
     *params.objv_tracker = astate->objv_tracker;
   }
 
   RGWBucketInfo& bucket_info = source->get_bucket_info();
 
+  // 请求里指定了分片号：需要把目标切到"那个分片自己的对象"上。
   if (params.part_num) {
+    // 先把头对象上的加密属性、ETag 拷贝一份，切完分片后再合并回去。
     map<string, bufferlist> src_attrset;
     for (auto& iter : astate->attrset) {
       if (boost::algorithm::starts_with(iter.first, RGW_ATTR_CRYPT_PREFIX)) {
@@ -7825,6 +7840,7 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
     }
     int parts_count = 0;
     // use the manifest to redirect to the requested part number
+    // 重点调用：按 manifest 找到这个分片对应的对象，把 astate 换成它的状态。
     r = get_part_obj_state(dpp, y, store, bucket_info, &source->get_ctx(),
                            manifest, *params.part_num, &parts_count,
                            part_prefetch, &astate, &manifest);
@@ -7832,13 +7848,16 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
       // for non-multipart uploads, treat requests for the first part as a
       // request for the entire range. this behavior is expected by the java
       // sdk's TransferManager.download()
+      // 不是多段上传的对象：Java SDK 会把"读第一段"当成"读整个对象"，这里迁就它。
       ldpp_dout(dpp, 4) << "requested part #" << *params.part_num
           << ": " << cpp_strerror(r) << dendl;
     } else if (r < 0) {
+      // 其他错误：分片号非法。
       ldpp_dout(dpp, 4) << "failed to read part #" << *params.part_num
           << ": " << cpp_strerror(r) << dendl;
       return -ERR_INVALID_PART;
     } else if (!astate->exists) {
+      // 分片对象不存在。
       ldpp_dout(dpp, 4) << "part #" << *params.part_num
           << " does not exist" << dendl;
       return -ERR_INVALID_PART;
@@ -7846,6 +7865,8 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
       params.parts_count = parts_count;
     }
 
+    // 把刚才存下来的加密属性/ETag 补回到分片对象的状态上，
+    // 这样上层的解密、ETag 校验逻辑对分片也成立。
     for (auto& iter : src_attrset) {
       ldpp_dout(dpp, 4) << "copy crypt attr: " << iter.first << dendl;
       if (astate->attrset.find(iter.first) == astate->attrset.end()) {
@@ -7854,21 +7875,26 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
     }
     auto etag_iter = src_attrset.find(RGW_ATTR_ETAG);
     if (etag_iter != src_attrset.end()) {
+      // ETag 以整个对象的为准，覆盖分片自己的。
       ldpp_dout(dpp, 4) << "overwrite etag to " << etag_iter->second << dendl;
       astate->attrset[RGW_ATTR_ETAG] = etag_iter->second;
     }
   }
 
+  // 把"逻辑对象"换算成"真实存储对象"：一个是 head 对象名，
+  // 一个是它所在的 pool（后面的读写都基于这个）。
   state.obj = astate->obj;
   store->obj_to_raw(bucket_info.placement_rule, state.obj, &state.head_obj);
 
   state.cur_pool = state.head_obj.pool;
   state.cur_ioctx = &state.io_ctxs[state.cur_pool];
 
+  // 重点调用：拿到 head 对象所在 pool 的 ioctx（真正读数据要用的句柄）。
   r = store->get_obj_head_ioctx(dpp, bucket_info, state.obj, state.cur_ioctx);
   if (r < 0) {
     return r;
   }
+  // 回填调用方要的输出：目标对象名、attrs、最后修改时间。
   if (params.target_obj) {
     *params.target_obj = state.obj;
   }
@@ -7886,6 +7912,8 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
   }
 
   /* Convert all times go GMT to make them compatible */
+  // 处理基于时间的条件请求（If-Modified-Since / If-Unmodified-Since）：
+  // 把对象时间和请求里的时间都换算成可比较的权重，再判断。
   if (conds.mod_ptr || conds.unmod_ptr) {
     obj_time_weight src_weight;
     src_weight.init(astate);
@@ -7894,6 +7922,8 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
     obj_time_weight dest_weight;
     dest_weight.high_precision = conds.high_precision_time;
 
+    // If-Modified-Since：对象没比这个时间更新，就回 304。
+    // （带了 if_nomatch 时不按时间判断，只按 ETag 判断）
     if (conds.mod_ptr && !conds.if_nomatch) {
       dest_weight.init(*conds.mod_ptr, conds.mod_zone_id, conds.mod_pg_ver);
       ldpp_dout(dpp, 10) << "If-Modified-Since: " << dest_weight << " Last-Modified: " << src_weight << dendl;
@@ -7902,6 +7932,7 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
       }
     }
 
+    // If-Unmodified-Since：对象比这个时间新，说明期间被改过，回 412。
     if (conds.unmod_ptr && !conds.if_match) {
       dest_weight.init(*conds.unmod_ptr, conds.mod_zone_id, conds.mod_pg_ver);
       ldpp_dout(dpp, 10) << "If-UnModified-Since: " << dest_weight << " Last-Modified: " << src_weight << dendl;
@@ -7911,11 +7942,13 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
     }
   }
 
+  // 处理基于 ETag 的条件请求：把对象的 ETag 取出来比较。
   if (conds.if_match || conds.if_nomatch) {
     r = get_attr(dpp, RGW_ATTR_ETAG, etag, y);
     if (r < 0)
       return r;
 
+    // If-Match：客户端给的 ETag 和对象对不上 → 412（可以带 "*" 表示只要求存在）。
     if (conds.if_match) {
       string if_match_str = rgw_string_unquote(conds.if_match);
       if (if_match_str.compare("*") != 0) {
@@ -7928,6 +7961,7 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
       }
     }
 
+    // If-None-Match：ETag 相同（或 "*"）说明没变化 → 304。
     if (conds.if_nomatch) {
       string if_nomatch_str = rgw_string_unquote(conds.if_nomatch);
       if (if_nomatch_str.compare("*") == 0) {
@@ -7941,6 +7975,7 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
     }
   }
 
+  // 最后把大小和 epoch 回填给上层。
   if (params.obj_size) {
     *params.obj_size = astate->size;
   }
