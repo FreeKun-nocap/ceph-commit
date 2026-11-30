@@ -8436,32 +8436,49 @@ int RGWRados::get_obj_iterate_cb(const DoutPrefixProvider *dpp,
   return d->flush(std::move(completed));
 }
 
+/**
+ * 真正读数据的入口：按 manifest 把对象切成一块块，异步并发地读，
+ * 读完按顺序交给上层回调（那个回调链最终写到客户端）。
+ */
 int RGWRados::Object::Read::iterate(const DoutPrefixProvider *dpp, int64_t ofs, int64_t end, RGWGetDataCB *cb,
                                     optional_yield y)
 {
   RGWRados *store = source->get_store();
   CephContext *cct = store->ctx();
+  // 每次向 RADOS 发多大的读请求；以及同时允许有多少在读（异步窗口）。
   const uint64_t chunk_size = cct->_conf->rgw_get_obj_max_req_size;
   const uint64_t window_size = cct->_conf->rgw_get_obj_window_size;
 
+  // 限流器：控制同时在途的异步读数量，防止一次拉太多把内存/连接打爆。
   auto aio = rgw::make_throttle(window_size, y);
+  // 这个对象负责收集读回来的数据块、按偏移排序、依次交给 cb。
   get_obj_data data(store, cb, &*aio, ofs, y);
 
+  // 兜底：state.obj 没设置的话，用 source 上的对象。
   if (state.obj.empty()) {
     state.obj = source->get_obj();
   }
 
+  // 重点调用：遍历对象的数据布局（普通对象就一块，大对象/多段上传有很多块），
+  // 每块回调 _get_obj_iterate_cb -> 发异步 RADOS 读。
   int r = store->iterate_obj(dpp, source->get_ctx(), source->get_bucket_info(), state.obj,
                              ofs, end, chunk_size, _get_obj_iterate_cb, &data, y);
   if (r < 0) {
+    // 读失败：把还在途的异步请求作废掉，别再把数据往客户端写。
     ldpp_dout(dpp, 0) << "iterate_obj() failed with " << r << dendl;
     data.cancel(); // drain completions without writing back to client
     return r;
   }
 
+  // 等所有异步读完成；期间按顺序把数据交给 cb（出错则返回错误）。
   return data.drain();
 }
 
+/**
+ * 把"要读的范围"拆成实际要读的数据块，逐块回调。
+ * 普通对象就是 head 对象上的一串偏移；多段/大对象要按 manifest
+ * 找到每一段落在哪个物理对象、段内偏移是多少，再一块块交给回调去读。
+ */
 int RGWRados::iterate_obj(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
                           RGWBucketInfo& bucket_info, const rgw_obj& obj,
                           off_t ofs, off_t end, uint64_t max_chunk_size,
@@ -8475,13 +8492,17 @@ int RGWRados::iterate_obj(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
   RGWObjState *astate = NULL;
   RGWObjManifest *manifest = nullptr;
 
+  // 逻辑对象 -> 物理 head 对象（落哪个 pool、叫什么名字）。
   obj_to_raw(bucket_info.placement_rule, obj, &head_obj);
 
+  // 取对象状态和 manifest（数据布局）。这里 follow_olh=false，
+  // 因为调用方已经定好要读哪个对象，不用再追版本头。
   int r = get_obj_state(dpp, &obj_ctx, bucket_info, obj, &astate, &manifest, false, y);
   if (r < 0) {
     return r;
   }
 
+  // 本次要读多少字节（end 为负表示不确定，先按 0 处理，靠后续逻辑兜底）。
   if (end < 0)
     len = 0;
   else
@@ -8489,34 +8510,46 @@ int RGWRados::iterate_obj(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
 
   if (manifest) {
     /* now get the relevant object stripe */
+    // 有 manifest：大对象/多段上传，数据分散在多个物理对象里。
+    // 先定位 ofs 落在哪个 stripe（段）上。
     RGWObjManifest::obj_iterator iter = manifest->obj_find(dpp, ofs);
 
     RGWObjManifest::obj_iterator obj_end = manifest->obj_end(dpp);
 
+    // 逐段遍历，直到读完请求范围。
     for (; iter != obj_end && ofs <= end; ++iter) {
       off_t stripe_ofs = iter.get_stripe_ofs();
       off_t next_stripe_ofs = stripe_ofs + iter.get_stripe_size();
 
+      // 段内按 max_chunk_size 再切块，避免单次读太大。
       while (ofs < next_stripe_ofs && ofs <= end) {
+        // 这一块实际落在哪个物理对象上。
         read_obj = iter.get_location().get_raw_obj(this);
+        // 本次能读多少：不超过段内剩余，也不超过请求剩余。
         uint64_t read_len = std::min(len, iter.get_stripe_size() - (ofs - stripe_ofs));
+        // 物理对象内的偏移 = 段起点偏移 + 段内已读部分。
         read_ofs = iter.location_ofs() + (ofs - stripe_ofs);
 
+        // 再受单块上限约束。
         if (read_len > max_chunk_size) {
           read_len = max_chunk_size;
         }
 
+        // 记录这块是不是 head 对象（有些后续处理需要区分）。
         reading_from_head = (read_obj == head_obj);
+        // 重点调用：把这块交给回调，由它发异步读。
         r = cb(dpp, read_obj, ofs, read_ofs, read_len, reading_from_head, astate, arg);
 	if (r < 0) {
 	  return r;
         }
 
+        // 推进：剩余长度、当前偏移。
 	len -= read_len;
         ofs += read_len;
       }
     }
   } else {
+    // 没有 manifest：普通对象，数据全在 head 对象上，直接从头按块切。
     while (ofs <= end) {
       read_obj = head_obj;
       uint64_t read_len = std::min(len, max_chunk_size);
