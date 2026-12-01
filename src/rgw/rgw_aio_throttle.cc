@@ -119,20 +119,27 @@ auto YieldingAioThrottle::async_wait(CompletionToken&& token)
       }, token);
 }
 
+/**
+ * 提交一个异步操作，顺便做窗口节流：
+ * 在途的数据量没超过窗口就直接发；超了就挂起等，直到别的操作完成腾出空间。
+ */
 AioResultList YieldingAioThrottle::get(rgw_raw_obj obj,
                                        OpFunc&& f,
                                        uint64_t cost, uint64_t id)
 {
+  // 每个在途操作一个 Pending 记录：对象、偏移 id、消耗的窗口额度、结果。
   auto p = std::make_unique<Pending>();
   p->obj = std::move(obj);
   p->id = id;
   p->cost = cost;
 
+  // 单次请求比整个窗口还大：永远等不到空间，直接判失败，不提交。
   if (cost > window) {
     p->result = -EDEADLK; // would never succeed
     completed.push_back(*p);
   } else {
     // wait for the write size to become available
+    // 先占额度；窗口满了就睡在这儿，等已完成的操作归还额度时被唤醒。
     pending_size += p->cost;
     if (!is_available()) {
       ceph_assert(waiter == Wait::None);
@@ -140,15 +147,19 @@ AioResultList YieldingAioThrottle::get(rgw_raw_obj obj,
 
       boost::system::error_code ec;
       waiter = Wait::Available;
+      // 协程让出，不阻塞线程
       async_wait(yield[ec]);
     }
 
     // register the pending write and initiate the operation
+    // 登记到在途列表，然后把操作真正发出去（f 里就是提交 librados 异步读/写）。
     pending.push_back(*p);
     std::move(f)(this, *static_cast<AioResult*>(p.get()));
   }
+  // 对象所有权交给在途列表（完成后由完成回调释放），这里只放行不析构。
   // coverity[leaked_storage:SUPPRESS]
   p.release();
+  // 返回"刚完成"的一批结果给调用方，由它按顺序交付数据。
   return std::move(completed);
 }
 

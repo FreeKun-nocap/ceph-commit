@@ -8383,6 +8383,10 @@ static int _get_obj_iterate_cb(const DoutPrefixProvider *dpp,
                                       is_head_obj, astate, arg);
 }
 
+/**
+ * 真正发读请求的地方：把一块数据构造成 ObjectReadOperation，
+ * 通过 aio 异步提交给 librados，然后顺手把已完成的结果按顺序交付。
+ */
 int RGWRados::get_obj_iterate_cb(const DoutPrefixProvider *dpp,
                                  const rgw_raw_obj& read_obj, off_t obj_ofs,
                                  off_t read_ofs, off_t len, bool is_head_obj,
@@ -8394,12 +8398,16 @@ int RGWRados::get_obj_iterate_cb(const DoutPrefixProvider *dpp,
 
   if (is_head_obj) {
     /* only when reading from the head object do we need to do the atomic test */
+    // 只有读 head 对象时才做原子性检验：确认读到的就是这个版本、
+    // 没被别人删掉改掉（把校验条件挂进这次读操作里）。
     int r = append_atomic_test(dpp, astate, op);
     if (r < 0)
       return r;
 
     // astate can be modified by append_atomic_test
     // coverity[check_after_deref:SUPPRESS]
+    // 如果对象状态里已经缓存了头部数据（预取/内联数据），直接从内存交给客户端，
+    // 不用再去 RADOS 读这一截。
     if (astate &&
         obj_ofs < astate->data.length()) {
       unsigned chunk_len = std::min((uint64_t)astate->data.length() - obj_ofs, (uint64_t)len);
@@ -8408,6 +8416,7 @@ int RGWRados::get_obj_iterate_cb(const DoutPrefixProvider *dpp,
       if (r < 0)
         return r;
 
+      // 交付完这部分，把游标和剩余长度推进；如果全给完了就直接返回。
       len -= chunk_len;
       d->offset += chunk_len;
       read_ofs += chunk_len;
@@ -8417,6 +8426,7 @@ int RGWRados::get_obj_iterate_cb(const DoutPrefixProvider *dpp,
     }
   }
 
+  // 拿到这个物理对象的引用（ioctx + oid）。
   rgw_rados_ref obj;
   int r = rgw_get_rados_ref(dpp, d->rgwrados->get_rados_handle(), read_obj,
 			    &obj);
@@ -8426,13 +8436,17 @@ int RGWRados::get_obj_iterate_cb(const DoutPrefixProvider *dpp,
   }
 
   ldpp_dout(dpp, 20) << "rados->get_obj_iterate_cb oid=" << read_obj.oid << " obj-ofs=" << obj_ofs << " read_ofs=" << read_ofs << " len=" << len << dendl;
+  // 构造"读 read_ofs 开始的 len 字节"这个操作。
   op.read(read_ofs, len, nullptr, nullptr);
 
+  // cost 用于限流计费；id 用逻辑偏移，保证完成顺序乱了也能按 id 排序交付。
   const uint64_t cost = len;
   const uint64_t id = obj_ofs; // use logical object offset for sorting replies
 
+  // 重点调用：异步提交这次读；返回的是"刚刚完成"的一批结果。
   auto completed = d->aio->get(obj.obj, rgw::Aio::librados_op(obj.ioctx, std::move(op), d->yield), cost, id);
 
+  // 把已完成的块按逻辑偏移顺序交付给上层（可能一次交好几块）。
   return d->flush(std::move(completed));
 }
 

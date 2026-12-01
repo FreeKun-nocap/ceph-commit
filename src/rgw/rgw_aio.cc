@@ -88,15 +88,25 @@ struct Handler {
   }
 };
 
+/**
+ * 把一次 librados 异步操作包装成一个"待执行函数"返回。
+ * 节流器拿到它之后调用，就相当于把请求真正提交给 RADOS；
+ * 完成时由 Handler 回调把结果记下、归还窗口额度。
+ */
 template <typename Op>
 Aio::OpFunc aio_abstract(librados::IoCtx ctx, Op&& op,
                          boost::asio::yield_context yield,
                          jspan_context* trace_ctx) {
+  // 闭包捕获 ioctx、操作对象、yield 上下文和追踪信息，等调用时才真正提交。
   return [ctx = std::move(ctx), op = std::forward<Op>(op), yield, trace_ctx] (Aio* aio, AioResult& r) mutable {
       // arrange for the completion Handler to run on the yield_context's strand
       // executor so it can safely call back into Aio without locking
+      // 完成的回调要跑在同一个 executor/strand 上，这样回调里操作 Aio
+      // 不会和协程那边并发竞争。
       auto ex = yield.get_executor();
 
+      // 重点调用：把操作以异步方式发给 RADOS；完成时调用 Handler，
+      // Handler 负责记录返回值/数据，然后 aio->put() 归还额度并唤醒等待者。
       librados::async_operate(ex, ctx, r.obj.oid, std::move(op), 0, trace_ctx,
                               bind_executor(ex, Handler{aio, ctx, r}));
     };
