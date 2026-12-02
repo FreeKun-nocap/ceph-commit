@@ -163,16 +163,23 @@ AioResultList YieldingAioThrottle::get(rgw_raw_obj obj,
   return std::move(completed);
 }
 
+/**
+ * 一个异步操作完成后进来：把它从"在途"挪到"已完成"，归还窗口额度，
+ * 如果有协程因为窗口满在睡，就把它唤醒。
+ */
 void YieldingAioThrottle::put(AioResult& r)
 {
   auto& p = static_cast<Pending&>(r);
 
   // move from pending to completed
+  // 完成的结果放进 completed 列表，等调用方按顺序取走。
   pending.erase(pending.iterator_to(p));
   completed.push_back(p);
 
+  // 把这次操作占用的窗口额度还回去，后面的请求才有空间提交。
   pending_size -= p.cost;
 
+  // 有人在等空间的话，唤醒它（投递完成信号，协程从 async_wait 处继续）。
   if (waiter_ready()) {
     ceph_assert(completion);
     ceph::async::post(std::move(completion), boost::system::error_code{});

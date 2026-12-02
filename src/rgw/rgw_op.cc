@@ -4604,8 +4604,14 @@ int RGWPutObj::get_lua_filter(std::unique_ptr<rgw::sal::DataProcessor>* filter, 
   return 0;
 }
 
+/**
+ * 写对象的主流程（普通 PUT / 多段上传的一段 / 追加 / 服务器端拷贝共用）。
+ * 套路：检查参数和配额 -> 选一个 Writer -> 组一条数据加工链
+ * -> 循环收数据并处理 -> 生成 ETag/属性 -> complete 真正落盘 -> 发通知/写日志。
+ */
 void RGWPutObj::execute(optional_yield y)
 {
+  // 客户端给的 MD5（base64 解码后）和自定义 ETag，用于最后核对。
   char supplied_md5_bin[CEPH_CRYPTO_MD5_DIGESTSIZE + 1];
   char supplied_md5[CEPH_CRYPTO_MD5_DIGESTSIZE * 2 + 1];
   char calc_md5[CEPH_CRYPTO_MD5_DIGESTSIZE * 2 + 1];
@@ -4621,24 +4627,31 @@ void RGWPutObj::execute(optional_yield y)
 
   auto counters = rgw::op_counters::get(s);
 
+  // 动态大对象（DLO）/静态大对象（SLO）有自己的清单生成方式，
+  // 这两种情况不需要按整个对象重算 MD5。
   bool need_calc_md5 = (dlo_manifest == NULL) && (slo_info == NULL);
   rgw::op_counters::inc(counters, l_rgw_op_put_obj, 1);
 
   // report latency on return
+  // 不论从哪条路径返回，退出时都自动记一次耗时。
   auto put_lat = make_scope_guard([&] {
       rgw::op_counters::tinc(counters, l_rgw_op_put_obj_lat, s->time_elapsed());
     });
 
+  // 先按参数非法算，后面成功了自然覆盖。
   op_ret = -EINVAL;
+  // 没解析出对象名：没法写，直接失败。
   if (rgw::sal::Object::empty(s->object.get())) {
     return;
   }
 
+  // 桶不存在：回 404。
   if (!s->bucket_exists) {
     op_ret = -ERR_NO_SUCH_BUCKET;
     return;
   }
 
+  // 取出系统版本参数：olh_epoch（版本头纪元）和客户端指定的 version_id。
   op_ret = get_system_versioning_params(s, &olh_epoch, &version_id);
   if (op_ret < 0) {
     ldpp_dout(this, 20) << "get_system_versioning_params() returned ret="
@@ -4646,6 +4659,7 @@ void RGWPutObj::execute(optional_yield y)
     return;
   }
 
+  // 客户端带了 Content-MD5：解成二进制，最后算完要和它比对。
   if (supplied_md5_b64) {
     need_calc_md5 = true;
 
@@ -4662,6 +4676,8 @@ void RGWPutObj::execute(optional_yield y)
     ldpp_dout(this, 15) << "supplied_md5=" << supplied_md5 << dendl;
   }
 
+  // 非分块上传时数据长度是已知的，先按 Content-Length 预检查一次配额；
+  // 分块上传（chunked）此时还不知道最终多大，留到写完后统一检查。
   if (!chunked_upload) { /* with chunked upload we don't know how big is the upload.
                             we also check sizes at the end anyway */
     op_ret = s->bucket->check_quota(this, quota, s->content_length, y);
@@ -4671,14 +4687,17 @@ void RGWPutObj::execute(optional_yield y)
     }
   }
 
+  // 客户端给了 ETag：先存下来，最后和算出的 ETag 对比。
   if (supplied_etag) {
     strncpy(supplied_md5, supplied_etag, sizeof(supplied_md5) - 1);
     supplied_md5[sizeof(supplied_md5) - 1] = '\0';
   }
 
+  // 带了 uploadId，说明这是多段上传中的一个分片。
   const bool multipart = !multipart_upload_id.empty();
 
   /* Handle object versioning of Swift API. */
+  // Swift API 的版本化语义：写新版本前先处理旧版本（拷贝/归档），普通写才做。
   if (! multipart) {
     op_ret = s->object->swift_versioning_copy(s->owner, s->user->get_id(),
                                               this, s->yield);
@@ -4688,6 +4707,8 @@ void RGWPutObj::execute(optional_yield y)
   }
 
   // make reservation for notification if needed
+  // 先把"对象将要创建"的通知名额占上（桶通知过滤规则不匹配就不占），
+  // 真正的通知在写成功之后才发。
   std::unique_ptr<rgw::sal::Notification> res
 		     = driver->get_notification(
 		       s->object.get(), s->src_object.get(), s,
@@ -4700,6 +4721,7 @@ void RGWPutObj::execute(optional_yield y)
   }
 
   // create the object processor
+  // 根据写方式选一个 Writer：多段的一段 / 追加 / 普通原子写。
   std::unique_ptr<rgw::sal::Writer> processor;
 
   rgw_placement_rule *pdest_placement = &s->dest_placement;
@@ -4707,6 +4729,7 @@ void RGWPutObj::execute(optional_yield y)
   s->object->set_trace(s->trace->GetContext());
 
   if (multipart) {
+    // 多段上传：先按 uploadId 取回这次上传的状态（目标布局、校验算法等）。
     std::unique_ptr<rgw::sal::MultipartUpload> upload;
     upload = s->bucket->get_multipart_upload(s->object->get_name(),
 					 multipart_upload_id);
@@ -4735,6 +4758,7 @@ void RGWPutObj::execute(optional_yield y)
 				   s->owner, pdest_placement,
 				   multipart_part_num, multipart_part_str);
   } else if(append) {
+    // 追加写：版本化桶不允许（追加会破坏版本语义）。
     if (s->bucket->versioned()) {
       op_ret = -ERR_INVALID_BUCKET_STATE;
       return;
@@ -4744,6 +4768,7 @@ void RGWPutObj::execute(optional_yield y)
 					 pdest_placement, s->req_id, position,
 					 &cur_accounted_size);
   } else {
+    // 普通写：版本化桶要确定版本 id（客户端指定或随机生成）。
     if (s->bucket->versioning_enabled()) {
       if (!version_id.empty()) {
         s->object->set_instance(version_id);
@@ -4752,6 +4777,7 @@ void RGWPutObj::execute(optional_yield y)
         version_id = s->object->get_instance();
       }
     }
+    // 拿到原子写 writer（RADOS 实现里就是负责把数据流式写进对象的那个）。
     processor = driver->get_atomic_writer(this, s->yield, s->object.get(),
 					 s->owner,
 					 pdest_placement, olh_epoch, s->req_id);
@@ -4762,12 +4788,14 @@ void RGWPutObj::execute(optional_yield y)
   }
 #endif
 
+  // 重点调用：writer 先做准备（确定 head 对象、加锁、初始化内部结构）。
   op_ret = processor->prepare(s->yield);
   if (op_ret < 0) {
     ldpp_dout(this, 20) << "processor->prepare() returned ret=" << op_ret
 		      << dendl;
     return;
   }
+  // 服务器端拷贝：不带 range 时先加载源对象状态，拿它的真实大小。
   if ((! copy_source.empty()) && !copy_source_range) {
     auto bucket = driver->get_bucket(copy_source_bucket_info);
     auto obj = bucket->get_object(rgw_obj_key(copy_source_object_name,
@@ -4784,6 +4812,7 @@ void RGWPutObj::execute(optional_yield y)
       try{
         decode(m, bl);
         if (m.is_tier_type_s3()) {
+          // 源对象已经分层到外部 S3 上，数据不在本地，不能直接拷。
           op_ret = -ERR_INVALID_OBJECT_STATE;
           s->err.message = "This object was transitioned to cloud-s3";
           ldpp_dout(this, 4) << "Cannot copy cloud tiered object. Failing with "
@@ -4798,17 +4827,21 @@ void RGWPutObj::execute(optional_yield y)
       }
     }
 
+    // 源对象不存在：404。
     if (!obj->exists()){
       op_ret = -ENOENT;
       return;
     }
+    // 拷贝整个对象：结束位置 = 大小 - 1。
     lst = obj->get_accounted_size() - 1;
   } else {
+    // 其他情况（普通上传 / 带范围的拷贝）直接用请求里给的范围。
     lst = copy_source_range_lst;
   }
   fst = copy_source_range_fst;
 
   // no filters by default
+  // 默认没有加工，数据直接进 writer；下面按需在前面套 filter。
   rgw::sal::DataProcessor *filter = processor.get();
 
   const auto& compression_type = driver->get_compression_type(*pdest_placement);
@@ -4823,7 +4856,9 @@ void RGWPutObj::execute(optional_yield y)
   std::unique_ptr<rgw::sal::DataProcessor> run_lua;
 
   /* data processor filters--last filter runs first */
+  // 注意顺序：每套一层 filter，它就变成链头；数据先进最后套的那层，最后才到 writer。
   if (!append) { // compression and encryption only apply to full object uploads
+    // 追加写不加压缩/加密，这些只对完整对象上传生效。
     op_ret = get_encrypt_filter(&encrypt, filter);
     if (op_ret < 0) {
       return;
@@ -4852,6 +4887,7 @@ void RGWPutObj::execute(optional_yield y)
     }
     /* checksum lua filters must run before compression and encryption
      * filters, checksum first (probably?) */
+    // 再套 lua 脚本和流式校验；校验要在压缩/加密之前算（算的是原始数据）。
     op_ret = get_lua_filter(&run_lua, filter);
     if (op_ret < 0) {
       return;
@@ -4876,13 +4912,16 @@ void RGWPutObj::execute(optional_yield y)
     }
   } /* !append */
   tracepoint(rgw_op, before_data_transfer, s->req_id.c_str());
+  // 主循环：每次从客户端（或拷贝源）收一块数据，过加工链交给 writer。
   do {
     bufferlist data;
     if (fst > lst)
       break;
     if (copy_source.empty()) {
+      // 普通上传：从客户端读下一块。
       len = get_data(data);
     } else {
+      // 服务器端拷贝：从源对象读一块，受单块最大尺寸限制。
       off_t cur_lst = min<off_t>(fst + s->cct->_conf->rgw_max_chunk_size - 1, lst);
       op_ret = get_data(fst, cur_lst, data);
       if (op_ret < 0)
@@ -4892,17 +4931,21 @@ void RGWPutObj::execute(optional_yield y)
       fst += len;
     }
     if (len < 0) {
+      // 读出错。
       op_ret = len;
       ldpp_dout(this, 20) << "get_data() returned ret=" << op_ret << dendl;
       return;
     } else if (len == 0) {
+      // 读到头了（客户端发完或源对象读完）。
       break;
     }
 
     if (need_calc_md5) {
+      // 顺手更新整个对象的 MD5。
       hash.Update((const unsigned char *)data.c_str(), data.length());
     }
 
+    // 重点调用：把这块送进加工链（加密/压缩/校验/脚本...），最后落到 writer。
     op_ret = filter->process(std::move(data), ofs);
     if (op_ret < 0) {
       ldpp_dout(this, 20) << "processor->process() returned ret="
@@ -4915,11 +4958,13 @@ void RGWPutObj::execute(optional_yield y)
   tracepoint(rgw_op, after_data_transfer, s->req_id.c_str(), ofs);
 
   // flush any data in filters
+  // 收完了：给 filter 传一个空块，让它把内部攒着的尾巴吐给 writer。
   op_ret = filter->process({}, ofs);
   if (op_ret < 0) {
     return;
   }
 
+  // 实际收到的长度必须和声明的 Content-Length 一致，否则拒绝（防止半截对象）。
   if (!chunked_upload && ofs != s->content_length) {
     op_ret = -ERR_REQUEST_TIMEOUT;
     return;
@@ -4942,6 +4987,7 @@ void RGWPutObj::execute(optional_yield y)
 
   hash.Final(m);
 
+  // 确实压缩了：把压缩信息（算法、原始大小、块表）存进属性，读时要解压。
   if (compressor && compressor->is_compressed()) {
     bufferlist tmp;
     RGWCompressionInfo cs_info;
@@ -4961,6 +5007,7 @@ void RGWPutObj::execute(optional_yield y)
         << ", blocks=" << cs_info.blocks.size() << dendl;
   }
   if (torrent) {
+    // 生成了 torrent：把种子文件内容存进对象属性，之后 GET ?torrent 直接取。
     auto bl = torrent->bencode_torrent(s->object->get_name());
     if (bl.length()) {
       ldpp_dout(this, 20) << "storing " << bl.length()
@@ -4969,19 +5016,23 @@ void RGWPutObj::execute(optional_yield y)
     }
   }
 
+  // 摘要转成十六进制字符串，作为默认 ETag。
   buf_to_hex(m, CEPH_CRYPTO_MD5_DIGESTSIZE, calc_md5);
 
   etag = calc_md5;
 
+  // 客户端给了 MD5 就必须一致，不一致说明传输过程中数据坏了。
   if (supplied_md5_b64 && strcmp(calc_md5, supplied_md5)) {
     op_ret = -ERR_BAD_DIGEST;
     return;
   }
 
+  // 把 ACL 编码进对象属性（访问控制随对象走）。
   policy.encode(aclbl);
   emplace_attr(RGW_ATTR_ACL, std::move(aclbl));
 
   if (dlo_manifest) {
+    // 动态大对象：把清单编码进属性（读的时候按清单逐段取）。
     op_ret = encode_dlo_manifest_attr(dlo_manifest, attrs);
     if (op_ret < 0) {
       ldpp_dout(this, 0) << "bad user manifest: " << dlo_manifest << dendl;
@@ -4989,6 +5040,8 @@ void RGWPutObj::execute(optional_yield y)
     }
   }
 
+  // 查桶的同步策略：如果这个对象在复制范围内，先打上 PENDING 状态，
+  // 等复制流程完成后改状态。
   RGWBucketSyncPolicyHandlerRef policy_handler;
   op_ret = driver->get_sync_policy_handler(this, std::nullopt, s->bucket->get_key(), &policy_handler, s->yield);
 
@@ -5002,19 +5055,23 @@ void RGWPutObj::execute(optional_yield y)
     emplace_attr(RGW_ATTR_OBJ_REPLICATION_STATUS, std::move(repl_bl));
   }
 
+  // 静态大对象：把清单存进属性。
   if (slo_info) {
     bufferlist manifest_bl;
     encode(*slo_info, manifest_bl);
     emplace_attr(RGW_ATTR_SLO_MANIFEST, std::move(manifest_bl));
   }
 
+  // 客户端指定了 ETag 就必须一致。
   if (supplied_etag && etag.compare(supplied_etag) != 0) {
     op_ret = -ERR_UNPROCESSABLE_ENTITY;
     return;
   }
+  // ETag 写进对象属性，之后读请求直接返回它。
   bl.append(etag.c_str(), etag.size());
   emplace_attr(RGW_ATTR_ETAG, std::move(bl));
 
+  // 校验和收尾：和客户端给的比对；一致才把校验值存进属性。
   if (cksum_filter) {
     const auto& hdr = cksum_filter->header();
 
@@ -5051,6 +5108,7 @@ void RGWPutObj::execute(optional_yield y)
     }
   }
 
+  // 把通用属性、用户自定义元数据、标签、过期时间等一起塞进 attrs。
   populate_with_generic_attrs(s, attrs);
   op_ret = rgw_get_request_metadata(this, s->cct, s->info, attrs);
   if (op_ret < 0) {
@@ -5079,6 +5137,7 @@ void RGWPutObj::execute(optional_yield y)
     emplace_attr(RGW_ATTR_OBJECT_RETENTION, std::move(obj_retention_bl));
   }
  
+  // 桶日志（Journal 模式）先落一条；多段上传的分片不记，等 CompleteMultipart 统一记。
   if (!multipart) {
     op_ret = rgw::bucketlogging::log_record(driver, rgw::bucketlogging::LoggingType::Journal, s->object.get(), s, canonical_name(), etag, s->object->get_size(), this, y, false, false);
     if (op_ret  < 0) {
@@ -5088,11 +5147,14 @@ void RGWPutObj::execute(optional_yield y)
 
   // don't track the individual parts of multipart uploads. they replicate in
   // full after CompleteMultipart
+  // 分片不单独记操作日志，等整个多段对象完成后统一复制/记录。
   const uint32_t complete_flags = multipart ? 0 : rgw::sal::FLAG_LOG_OP;
 
   tracepoint(rgw_op, processor_complete_enter, s->req_id.c_str());
   const req_context rctx{this, s->yield, s->trace.get()};
 
+  // 重点调用：把数据、大小、ETag、属性一起交给 writer 完成落盘
+  // （RADOS 写事务 + 对象索引/元数据更新都在这一步）。
   op_ret =
     processor->complete(s->obj_size, etag, &mtime, real_time(), attrs,
 			cksum, (delete_at ? *delete_at : real_time()),
@@ -5104,6 +5166,7 @@ void RGWPutObj::execute(optional_yield y)
     return;
   }
 
+  // 标准桶日志：失败只告警，不影响请求结果（对象已经写成功了）。
   auto ret = rgw::bucketlogging::log_record(driver,
       rgw::bucketlogging::LoggingType::Standard,
       s->object.get(),
@@ -5120,6 +5183,7 @@ void RGWPutObj::execute(optional_yield y)
  }
 
   // send request to notification manager
+  // 写成功了，正式发出 ObjectCreated 通知（失败也不回滚，只记错误）。
   ret = res->publish_commit(this, s->obj_size, mtime, etag, s->object->get_instance());
   if (ret < 0) {
     ldpp_dout(this, 1) << "ERROR: publishing notification failed, with error: " << ret << dendl;
