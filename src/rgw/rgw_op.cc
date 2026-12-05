@@ -4470,18 +4470,25 @@ public:
   }
 };
 
+// 读出来的每一块先攒在这里，最后一起交出去。
 int RGWPutObj::get_data_cb(bufferlist& bl, off_t bl_ofs, off_t bl_len)
 {
   bufferlist bl_tmp;
   bl.begin(bl_ofs).copy(bl_len, bl_tmp);
 
+  // 追加到累积缓冲，返回消费长度让读流程继续。
   bl_aux.append(bl_tmp);
 
   return bl_len;
 }
 
+/**
+ * 服务器端拷贝的取数：从源对象读 [fst, lst] 这一段，
+ * 解压/解密之后收集到 bl 里。
+ */
 int RGWPutObj::get_data(const off_t fst, const off_t lst, bufferlist& bl)
 {
+  // 读源对象也走一套"读过滤器链"，终点是 get_data_cb，把数据攒进 bl_aux。
   RGWPutObj_CB cb(this);
   RGWGetObj_Filter* filter = &cb;
   boost::optional<RGWGetObj_Decompress> decompress;
@@ -4496,17 +4503,20 @@ int RGWPutObj::get_data(const off_t fst, const off_t lst, bufferlist& bl)
   new_ofs = fst;
   new_end = lst;
 
+  // 定位源对象，拿它的读操作对象。
   auto bucket = driver->get_bucket(copy_source_bucket_info);
   auto obj = bucket->get_object(rgw_obj_key(copy_source_object_name,
                                             copy_source_version_id));
   auto read_op = obj->get_read_op();
 
+  // 重点调用：先读源对象元数据（同读路径的 prepare）。
   ret = read_op->prepare(s->yield, this);
   if (ret < 0)
     return ret;
 
   obj_size = obj->get_size();
 
+  // 源对象如果压缩过，读出来要解压。
   bool need_decompress;
   op_ret = rgw_compression_info_from_attrset(obj->get_attrs(), need_decompress, cs_info);
   if (op_ret < 0) {
@@ -4522,6 +4532,7 @@ int RGWPutObj::get_data(const off_t fst, const off_t lst, bufferlist& bl)
     filter = &*decompress;
   }
 
+  // 加密对象再加一层解密过滤器。
   auto attr_iter = obj->get_attrs().find(RGW_ATTR_MANIFEST);
   op_ret = this->get_decrypt_filter(&decrypt,
                                     filter,
@@ -4534,16 +4545,19 @@ int RGWPutObj::get_data(const off_t fst, const off_t lst, bufferlist& bl)
     return op_ret;
   }
 
+  // 把请求范围换算成偏移（越界会在这里被修正/拒绝）。
   ret = obj->range_to_ofs(obj_size, new_ofs, new_end);
   if (ret < 0)
     return ret;
 
   filter->fixup_range(new_ofs, new_end);
+  // 重点调用：真正从源对象读数据，经过滤器链交给 get_data_cb 累积。
   ret = read_op->iterate(this, new_ofs, new_end, filter, s->yield);
 
   if (ret >= 0)
     ret = filter->flush();
 
+  // 把攒下的数据交给调用方。
   bl.claim_append(bl_aux);
 
   return ret;

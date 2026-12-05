@@ -1071,23 +1071,31 @@ int RGWPutObj_ObjStore::get_params(optional_yield y)
   return 0;
 }
 
+/**
+ * 普通上传的取数据：从客户端连接读一块，最多一个 chunk 大小。
+ * 返回本次读到的字节数，0 表示客户端发完了。
+ */
 int RGWPutObj_ObjStore::get_data(bufferlist& bl)
 {
   size_t cl;
   uint64_t chunk_size = s->cct->_conf->rgw_max_chunk_size;
+  // 本次最多读多少：不超过剩余内容长度，也不超过单块上限。
   if (s->length) {
     cl = atoll(s->length) - ofs;
     if (cl > chunk_size)
       cl = chunk_size;
   } else {
+    // 分块上传没有 Content-Length，直接按整块读。
     cl = chunk_size;
   }
 
   int len = 0;
   {
+    // 统计流量计入该用户/bucket。
     ACCOUNTING_IO(s)->set_account(true);
     bufferptr bp(cl);
 
+    // 重点调用：从连接收数据（beast 流 → 这层最后落到读 socket）。
     const auto read_len  = recv_body(s, bp.c_str(), cl);
     if (read_len < 0) {
       return read_len;
@@ -1099,6 +1107,7 @@ int RGWPutObj_ObjStore::get_data(bufferlist& bl)
     ACCOUNTING_IO(s)->set_account(false);
   }
 
+  // 超过单对象大小上限：拒绝。
   if ((uint64_t)ofs + len > s->cct->_conf->rgw_max_put_size) {
     return -ERR_TOO_LARGE;
   }

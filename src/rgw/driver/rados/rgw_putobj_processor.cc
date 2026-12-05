@@ -93,22 +93,32 @@ int read_cloudtier_info_from_attrs(rgw::sal::Attrs& attrs, RGWObjCategory& categ
   return 0;
 }
 
+/**
+ * 写入数据的分流点：先把"头块"攒够写进 head 对象，
+ * 之后的数据全部交给 stripe 处理器按段切分往下写。
+ * 传空块（length==0）表示"数据收完了，收尾"。
+ */
 int HeadObjectProcessor::process(bufferlist&& data, uint64_t logical_offset)
 {
+  // 空块 = 收尾信号。
   const bool flush = (data.length() == 0);
 
   // capture the first chunk for special handling
+  // 还在头块范围内（或才刚开始）：这部分数据先攒起来。
   if (data_offset < head_chunk_size || data_offset == 0) {
     if (flush) {
       // flush partial chunk
+      // 收尾时头块还没攒满：把这几字节也当作第一块处理掉。
       return process_first_chunk(std::move(head_data), &processor);
     }
 
+    // 算出这次能补多少进头块（不超过头块剩余空间）。
     auto remaining = head_chunk_size - data_offset;
     auto count = std::min<uint64_t>(data.length(), remaining);
     data.splice(0, count, &head_data);
     data_offset += count;
 
+    // 头块攒满了：立刻写进 head 对象，同时初始化 stripe 处理器。
     if (data_offset == head_chunk_size) {
       // process the first complete chunk
       ceph_assert(head_data.length() == head_chunk_size);
@@ -117,6 +127,7 @@ int HeadObjectProcessor::process(bufferlist&& data, uint64_t logical_offset)
         return r;
       }
     }
+    // 这块数据全被头块吃掉了：直接返回，先别惊动 stripe 处理器。
     if (data.length() == 0) { // avoid flushing stripe processor
       return 0;
     }
@@ -124,6 +135,7 @@ int HeadObjectProcessor::process(bufferlist&& data, uint64_t logical_offset)
   ceph_assert(processor); // process_first_chunk() must initialize
 
   // send everything else through the processor
+  // 剩下的数据属于 stripe 部分：按它自己的偏移继续交给下一级。
   auto write_offset = data_offset;
   data_offset += data.length();
   return processor->process(std::move(data), write_offset);
@@ -165,24 +177,32 @@ int RadosWriter::set_stripe_obj(const rgw_raw_obj& raw_obj)
 			   &stripe_obj);
 }
 
+/**
+ * 真正把一块数据发给 RADOS：按偏移构造写操作，异步提交（不为每块等完成）。
+ */
 int RadosWriter::process(bufferlist&& bl, uint64_t offset)
 {
   bufferlist data = std::move(bl);
   const uint64_t cost = data.length();
+  // 空数据不写；创建空对象的场景在别处单独处理。
   if (cost == 0) { // no empty writes, use aio directly for creates
     return 0;
   }
   librados::ObjectWriteOperation op;
+  // 带点写提示（比如标记这段数据不可压缩），让 OSD 更好安排存储。
   add_write_hint(op);
+  // 偏移 0：整对象写（对象还不存在/第一段）；否则按偏移写指定位置。
   if (offset == 0) {
     op.write_full(data);
   } else {
     op.write(offset, data);
   }
   constexpr uint64_t id = 0; // unused
+  // 重点调用：异步提交写请求；窗口满了会在这里等（节流）。
   auto c = aio->get(stripe_obj.obj, Aio::librados_op(stripe_obj.ioctx,
 						     std::move(op), y, &trace),
 		    cost, id);
+  // 检查刚完成的结果：记录已成功写的对象，有错就返回第一个错误。
   return process_completed(c, &written);
 }
 
@@ -285,14 +305,24 @@ int ManifestObjectProcessor::next(uint64_t offset, uint64_t *pstripe_size)
 
 
 
+/**
+ * 头块攒齐后调这里：把这块数据先存起来（等 complete 时随 head 对象一起写），
+ * 并把后续数据的处理入口切到 stripe 处理器。
+ */
 int AtomicObjectProcessor::process_first_chunk(bufferlist&& data,
                                                DataProcessor **processor)
 {
+  // 不立即落盘：先攥在手里，complete 时作为元数据事务的一部分写进 head。
   first_chunk = std::move(data);
+  // 从下一块开始，数据都走 stripe 分支。
   *processor = &stripe;
   return 0;
 }
 
+/**
+ * 普通对象写入前的准备：算出 head 对象能装多少、后面按多大切段，
+ * 生成对象的布局规则（manifest），并把"分块/分段"两级处理器串起来。
+ */
 int AtomicObjectProcessor::prepare(optional_yield y)
 {
   uint64_t max_head_chunk_size;
@@ -301,15 +331,18 @@ int AtomicObjectProcessor::prepare(optional_yield y)
   uint64_t alignment;
   rgw_pool head_pool;
 
+  // 先看 head 对象落在哪个 pool；查不到说明配置有问题。
   if (!store->get_obj_data_pool(bucket_info.placement_rule, head_obj, &head_pool)) {
     return -EIO;
   }
 
+  // 这个 pool 单次写允许的最大块大小，以及要求的对齐。
   int r = store->get_max_chunk_size(head_pool, &max_head_chunk_size, dpp, &alignment);
   if (r < 0) {
     return r;
   }
 
+  // head 和 tail 不在同一个 pool 吗？（比如数据池单独配置）
   bool same_pool = true;
   if (bucket_info.placement_rule != tail_placement_rule) {
     rgw_pool tail_pool;
@@ -320,6 +353,7 @@ int AtomicObjectProcessor::prepare(optional_yield y)
     if (tail_pool != head_pool) {
       same_pool = false;
 
+      // 不同 pool 时按 tail pool 的限制切块，head 只放元数据不放数据。
       r = store->get_max_chunk_size(tail_pool, &chunk_size, dpp);
       if (r < 0) {
         return r;
@@ -330,6 +364,8 @@ int AtomicObjectProcessor::prepare(optional_yield y)
   }
 
   if (same_pool) {
+    // 同一 pool：只有开启了"数据就地内联"特性才把数据放进 head 对象，
+    // 否则 head 不放数据（head_max_size = 0），全部走 stripe 对象。
     RGWZonePlacementInfo placement_info;
     if (!store->svc.zone->get_zone_params().get_placement(bucket_info.placement_rule.name, &placement_info) || placement_info.inline_data) {
       head_max_size = max_head_chunk_size;
@@ -339,13 +375,16 @@ int AtomicObjectProcessor::prepare(optional_yield y)
     chunk_size = max_head_chunk_size;
   }
 
+  // 后续数据按多大一段（stripe）切；默认值按 pool 对齐要求修正。
   uint64_t stripe_size;
   const uint64_t default_stripe_size = store->ctx()->_conf->rgw_obj_stripe_size;
 
   store->get_max_aligned_size(default_stripe_size, alignment, &stripe_size);
 
+  // 普通对象的布局规则：前 head_max_size 字节放 head，剩下按 stripe_size 切段。
   manifest.set_trivial_rule(head_max_size, stripe_size);
 
+  // 创建 manifest 生成器，并取第一个 stripe 目标对象。
   r = manifest_gen.create_begin(store->ctx(), &manifest,
                                 bucket_info.placement_rule,
                                 &tail_placement_rule,
@@ -356,13 +395,17 @@ int AtomicObjectProcessor::prepare(optional_yield y)
 
   rgw_raw_obj stripe_obj = manifest_gen.get_cur_obj(store);
 
+  // 把第一个目标对象挂到 writer 上，后面写数据就写它。
   r = writer.set_stripe_obj(stripe_obj);
   if (r < 0) {
     return r;
   }
 
+  // 头块大小定了，告诉基类。
   set_head_chunk_size(head_max_size);
   // initialize the processors
+  // 处理器链：数据先按 chunk 切（ChunkProcessor），再按 stripe 切（StripeProcessor），
+  // 最终交给 writer 异步写 RADOS。
   chunk = ChunkProcessor(&writer, chunk_size);
   stripe = StripeProcessor(&chunk, this, head_max_size);
   return 0;
