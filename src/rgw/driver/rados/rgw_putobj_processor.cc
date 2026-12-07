@@ -411,6 +411,10 @@ int AtomicObjectProcessor::prepare(optional_yield y)
   return 0;
 }
 
+/**
+ * 写收尾：等所有异步写落地，然后把 head 对象（头块 + manifest + 属性）
+ * 一次性提交；到这一刻对象才对读可见。
+ */
 int AtomicObjectProcessor::complete(
 				size_t accounted_size,
 				const std::string& etag,
@@ -427,50 +431,66 @@ int AtomicObjectProcessor::complete(
 				const req_context& rctx,
 				uint32_t flags)
 {
+  // 重点调用：等所有在途的 stripe 写完成，不然 manifest 引用的对象可能还没写完。
   int r = writer.drain();
   if (r < 0) {
     return r;
   }
+  // 实际写进去的字节数（可能和 Content-Length 不一致）。
   const uint64_t actual_size = get_actual_size();
+  // 把最后一段的范围也记进 manifest（前面每切一段已经记过）。
   r = manifest_gen.create_next(actual_size);
   if (r < 0) {
     return r;
   }
 
+  // 标记 head 对象要走原子写：数据 + 元数据必须一次事务完成。
   obj_ctx.set_atomic(head_obj, true);
 
   RGWRados::Object op_target(store, bucket_info, obj_ctx, head_obj);
 
   /* some object types shouldn't be versioned, e.g., multipart parts */
+  // 有些对象不该做版本化（比如分片上传的 part）。
   op_target.set_versioning_disabled(!bucket_info.versioning_enabled());
 
   RGWRados::Object::Write obj_op(&op_target);
+  // 头块数据随这次元数据写一起落盘，不用再单独发一个写请求。
   obj_op.meta.data = &first_chunk;
+  // 对象由多段组成时，manifest 也必须在这里一起提交。
   obj_op.meta.manifest = &manifest;
   obj_op.meta.ptag = &unique_tag; /* use req_id as operation tag */
+  // 条件写：If-Match / If-None-Match。
   obj_op.meta.if_match = if_match;
   obj_op.meta.if_nomatch = if_nomatch;
   obj_op.meta.mtime = mtime;
   obj_op.meta.set_mtime = set_mtime;
   obj_op.meta.owner = owner;
   obj_op.meta.bucket_owner = bucket_info.owner;
+  // 创建对象（不是覆盖已有对象）。
   obj_op.meta.flags = PUT_OBJ_CREATE;
+  // 版本化用：OLH epoch 决定这次写的是哪个版本。
   obj_op.meta.olh_epoch = olh_epoch;
+  // 过期删除时间、用户自定义数据、跨区复制追踪信息。
   obj_op.meta.delete_at = delete_at;
   obj_op.meta.user_data = user_data;
   obj_op.meta.zones_trace = zones_trace;
+  // 告诉下层：tail 对象我们已经自己写好了，只需要处理 head 的元数据。
   obj_op.meta.modify_tail = true;
 
+  // 云端分层（cloud tier）相关的属性先解析出来。
   r = read_cloudtier_info_from_attrs(attrs, obj_op.meta.category, obj_op.meta.olh_epoch, manifest);
 
   if (r < 0) { // incase of any errors while decoding tier_config/restore attrs
     return r;
   }
 
+  // 重点调用：一次事务写 head 对象（数据 + xattr + 桶索引更新），对象在此刻可见。
   r = obj_op.write_meta(actual_size, accounted_size, attrs, rctx,
                         writer.get_trace(), flags & rgw::sal::FLAG_LOG_OP);
   if (r < 0) {
     if (r == -ETIMEDOUT) {
+      // 超时不代表没写成功：万一 head 最终落盘了，删掉 tail 会把对象写坏，
+      // 所以先不清算；真没成功就留成孤儿，交给 GC。
       // The head object write may eventually succeed, clear the set of objects for deletion. if it
       // doesn't ever succeed, we'll orphan any tail objects as if we'd crashed before that write
       writer.clear_written();
@@ -478,9 +498,11 @@ int AtomicObjectProcessor::complete(
     return r;
   }
   if (!obj_op.meta.canceled) {
+    // 提交成功：tail 对象已被 manifest 引用，不能再当垃圾删掉。
     // on success, clear the set of objects for deletion
     writer.clear_written();
   }
+  // 告诉调用方这次写是否被取消（比如条件写失败被取消）。
   if (pcanceled) {
     *pcanceled = obj_op.meta.canceled;
   }

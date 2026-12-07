@@ -3251,17 +3251,26 @@ int RGWRados::swift_versioning_restore(RGWObjectCtx& obj_ctx,
                                   handler, y);
 }
 
+/**
+ * head 对象元数据写的真正执行体：
+ * 先做准备（查状态、检查前置条件、准备索引 pending 项），
+ * 再把数据 + 各种 xattr 装进一个 librados 事务执行，
+ * 最后完成桶索引项、更新配额、处理各种竞争失败。
+ */
 int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_size,
                                            map<string, bufferlist>& attrs,
                                            bool assume_noent, void *_index_op,
                                            const req_context& rctx,
                                            jspan_context& trace, bool log_op)
 {
+  // 把 void* 转回索引操作对象（上层为了解耦类型传了 void*）。
   RGWRados::Bucket::UpdateIndex *index_op = static_cast<RGWRados::Bucket::UpdateIndex *>(_index_op);
   RGWRados *store = target->get_store();
 
+  // 这次 head 写的事务对象：数据、属性、mtime 最后都塞这里一起执行。
   ObjectWriteOperation op;
 #ifdef WITH_LTTNG
+  // 追踪用的请求 id（没开 LTTNG 时整段不编译）。
   const req_state* s =  get_req_state();
   string req_id;
   if (!s) {
@@ -3272,6 +3281,8 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   }
 #endif
 
+  // 拿对象当前状态：是否存在、大小、属性、manifest 等。
+  // assume_noent=true 表示"确信对象不存在"，可以省掉远程 stat，直接按不存在处理。
   RGWObjState *state;
   RGWObjManifest *manifest = nullptr;
   int r = target->get_state(rctx.dpp, &state, &manifest, false, rctx.y, assume_noent);
@@ -3280,11 +3291,13 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
 
   rgw_obj& obj = target->get_obj();
 
+  // 对象名不能为空。
   if (obj.get_oid().empty()) {
     ldpp_dout(rctx.dpp, 0) << "ERROR: " << __func__ << "(): cannot write object with empty name" << dendl;
     return -EIO;
   }
 
+  // 重点调用：算出 head 对象落在哪个 pool、哪个 rados 对象（ioctx + oid）。
   rgw_rados_ref ref;
   r = store->get_obj_head_ref(rctx.dpp, target->get_meta_placement_rule(), obj, &ref);
   if (r < 0)
@@ -3292,16 +3305,20 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
 
   bool is_olh = state->is_olh;
 
+  // 是不是"新建对象"（而不是在已有对象上改）。
   bool reset_obj = (meta.flags & PUT_OBJ_CREATE) != 0;
 
+  // 操作 tag：用于幂等和日志，优先用调用方给的，否则用索引操作的 tag。
   const string *ptag = meta.ptag;
   if (!ptag && !index_op->get_optag()->empty()) {
     ptag = index_op->get_optag();
   }
 
+  // 把状态挂到 target 上，后面的 prepare_atomic_modification 等要用。
   target->manifest = manifest;
   target->state = state;
   RGWObjState* current_state = target->state;
+  // 写的是具体某个版本：还要取"当前版本"的状态来做前置条件检查。
   if (!target->obj.key.instance.empty()) {
     r = target->get_current_version_state(rctx.dpp, current_state, rctx.y);
     if (r == -ENOENT) {
@@ -3311,20 +3328,26 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     }
   }
 
+  // 检查 If-Match / If-None-Match 前置条件（比如 S3 的乐观锁）。
   r = target->check_preconditions(rctx.dpp, std::nullopt, real_clock::zero(), false, meta.if_match, meta.if_nomatch, *current_state, rctx.y);
   if (r < 0) {
     return r;
   }
+  // guard：对象可能被并发改写时，需要在写事务里带上 attr id tag 做 CAS 校验；
+  // 只有"没有指定版本、也不是 If-None-Match:*"才需要。
   bool guard = ((target->manifest) || (target->state->obj_tag.length() != 0)) && (!target->state->fake_tag);
   bool set_attr_id_tag = guard && target->obj.key.instance.empty() && (meta.if_nomatch == nullptr || meta.if_nomatch != "*"sv);
+  // 重点调用：准备阶段——处理旧 tail 对象的删除列表、CAS tag、并发保护等。
   r = target->prepare_atomic_modification(rctx.dpp, op, reset_obj, ptag, meta.modify_tail, set_attr_id_tag, rctx.y);
   if (r < 0)
     return r;
 
+  // 没指定 mtime 就用当前时间。
   if (real_clock::is_zero(meta.set_mtime)) {
     meta.set_mtime = real_clock::now();
   }
 
+  // 桶开了对象锁（WORM）且新建对象：自动补上"保留到什么时候"的属性。
   if (target->get_bucket_info().obj_lock_enabled() && target->get_bucket_info().obj_lock.has_rule() && meta.flags == PUT_OBJ_CREATE) {
     auto iter = attrs.find(RGW_ATTR_OBJECT_RETENTION);
     if (iter == attrs.end()) {
@@ -3337,17 +3360,21 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     }
   }
 
+  // 版本化桶的 OLH 对象：带上版本标记。
   if (state->is_olh) {
     op.setxattr(RGW_ATTR_OLH_ID_TAG, state->olh_tag);
   }
 
+  // 事务里设置对象修改时间。
   struct timespec mtime_ts = real_clock::to_timespec(meta.set_mtime);
   op.mtime2(&mtime_ts);
 
+  // 有数据（头块）就整对象写：覆盖写连同旧属性一起覆盖掉。
   if (meta.data) {
     /* if we want to overwrite the data, we also want to overwrite the
        xattrs, so just remove the object */
     op.write_full(*meta.data);
+    // 原始数据是压缩过的：告诉 OSD 这段别再尝试压缩。
     if (state->compressed) {
       uint32_t alloc_hint_flags = librados::ALLOC_HINT_FLAG_INCOMPRESSIBLE;
       op.set_alloc_hint2(0, 0, alloc_hint_flags);
@@ -3358,6 +3385,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   string content_type;
   string storage_class;
 
+  // 要删掉的旧属性（比如覆盖写时清理掉不兼容的属性）。
   map<string, bufferlist>::iterator iter;
   if (meta.rmattrs) {
     for (iter = meta.rmattrs->begin(); iter != meta.rmattrs->end(); ++iter) {
@@ -3366,10 +3394,12 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     }
   }
 
+  // 重点：多段对象的"段表"就存在这里——manifest 序列化后写进 RGW_ATTR_MANIFEST。
   if (meta.manifest) {
     storage_class = meta.manifest->get_tail_placement().placement_rule.storage_class;
 
     /* remove existing manifest attr */
+    // 先去掉 attrs 里可能重复的 manifest，避免被下面的属性循环再写一遍。
     iter = attrs.find(RGW_ATTR_MANIFEST);
     if (iter != attrs.end())
       attrs.erase(iter);
@@ -3379,6 +3409,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     op.setxattr(RGW_ATTR_MANIFEST, bl);
   }
 
+  // 把这次要写的所有属性逐个挂到事务上，顺手记下 etag / content-type 后面索引要用。
   for (iter = attrs.begin(); iter != attrs.end(); ++iter) {
     const string& name = iter->first;
     bufferlist& bl = iter->second;
@@ -3394,16 +3425,19 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
       content_type = rgw_bl_str(bl);
     }
   }
+  // 没带 PG 版本号：让 OSD 顺手把对象的 pg ver 记下来（后面索引/一致性要用）。
   if (attrs.find(RGW_ATTR_PG_VER) == attrs.end()) {
     cls_rgw_obj_store_pg_ver(op, RGW_ATTR_PG_VER);
   }
 
+  // 记录数据是从哪个 zone 写来的（多站点追踪）。
   if (attrs.find(RGW_ATTR_SOURCE_ZONE) == attrs.end()) {
     bufferlist bl;
     encode(store->svc.zone->get_zone_short_id(), bl);
     op.setxattr(RGW_ATTR_SOURCE_ZONE, bl);
   }
 
+  // 存储类属性。
   if (!storage_class.empty()) {
     bufferlist bl;
     bl.append(storage_class);
@@ -3417,6 +3451,8 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
    * cannot be done for list-objects response and hence this
    * needs to be updated in bi entry itself.
    */
+  // 云端分层"临时恢复"的对象：列表接口也要显示原来的存储类，
+  // 所以把索引里记的 storage_class 换成 cloudtier 的那个。
   auto attr_iter = attrs.find(RGW_ATTR_RESTORE_TYPE);
   if (attr_iter != attrs.end()) {
     rgw::sal::RGWRestoreType rt;
@@ -3434,6 +3470,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     }
   }
 
+  // 事务是空的：没啥要写，直接成功（比如只更新索引的场景？）。
   if (!op.size())
     return 0;
 
@@ -3442,6 +3479,8 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   bool orig_exists;
   uint64_t orig_size;
   
+  // 记录写之前的对象状态，后面算配额增减要用。
+  // 多段上传的 head 不可变，直接当"原来没有"处理。
   if (!reset_obj) {    //Multipart upload, it has immutable head. 
     orig_exists = false;
     orig_size = 0;
@@ -3450,15 +3489,19 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     orig_size = state->accounted_size;
   }
 
+  // 判断这次算不算"版本化操作"：写指定 epoch、写具体版本、或桶开了版本化。
   bool versioned_target = (meta.olh_epoch && *meta.olh_epoch > 0) ||
                           !obj.key.instance.empty();
 
   bool versioned_op = (target->versioning_enabled() || is_olh || versioned_target);
 
+  // 是版本化操作就让索引日志带上标记。
   if (versioned_op) {
     index_op->set_bilog_flags(RGW_BILOG_FLAG_VERSIONED_OP);
   }
 
+  // 重点调用：在桶索引里先写一条 pending 项（占位 + CAS 校验），
+  // 这样即使后面的数据写失败，索引也能被恢复逻辑发现并修正。
   if (!index_op->is_prepared()) {
     tracepoint(rgw_rados, prepare_enter, req_id.c_str());
     r = index_op->prepare(rctx.dpp, CLS_RGW_OP_ADD, &state->write_tag, rctx.y);
@@ -3469,26 +3512,31 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
 
   auto& ioctx = ref.ioctx;
 
+  // 重点调用：真正执行 head 对象事务（数据 + 属性 + 各种标记），同步等结果。
   tracepoint(rgw_rados, operate_enter, req_id.c_str());
   r = rgw_rados_operate(rctx.dpp, ref.ioctx, ref.obj.oid, std::move(op), rctx.y, 0, &trace, &epoch);
   tracepoint(rgw_rados, operate_exit, req_id.c_str());
   if (r < 0) { /* we can expect to get -ECANCELED if object was replaced under,
                 or -ENOENT if was removed, or -EEXIST if it did not exist
                 before and now it does */
+    // 之前假定对象不存在，结果别人抢先创建了：返回 EEXIST，让上层重试普通路径。
     if (r == -EEXIST && assume_noent) {
       target->invalidate_state();
       return r;
     }
+    // 其他失败（被并发替换/删除等）走统一的撤销流程。
     goto done_cancel;
   }
 
   poolid = ioctx.get_id();
 
+  // 写成功后：清理掉不再需要的旧 tail 对象（keep_tail=false 时）。
   r = target->complete_atomic_modification(rctx.dpp, meta.keep_tail, rctx.y);
   if (r < 0) {
     ldpp_dout(rctx.dpp, 0) << "ERROR: complete_atomic_modification returned r=" << r << dendl;
   }
 
+  // 重点调用：把索引里的 pending 项"完成"——写入真实大小、mtime、etag 等，对象从此刻可被列出。
   tracepoint(rgw_rados, complete_enter, req_id.c_str());
   r = index_op->complete(rctx.dpp, poolid, epoch, size, accounted_size,
                         meta.set_mtime, etag, content_type,
@@ -3499,14 +3547,17 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   if (r < 0)
     goto done_cancel;
 
+  // 把最终 mtime 回传给调用方。
   if (meta.mtime) {
     *meta.mtime = meta.set_mtime;
   }
 
   /* note that index_op was using state so we couldn't invalidate it earlier */
+  // 索引已经用完了缓存的状态，现在可以作废，避免下次读到旧的。
   target->invalidate_state();
   state = NULL;
 
+  // 版本化对象：更新 OLH，指向这次写的版本（这是"当前版本"生效的地方）。
   if (versioned_op && meta.olh_epoch) {
     bool add_log = log_op && store->svc.zone->need_to_log_data();
     r = store->set_olh(rctx.dpp, target->get_ctx(), target->get_bucket_info(), obj, false, NULL, *meta.olh_epoch, real_time(), false, rctx.y, meta.zones_trace, add_log);
@@ -3515,6 +3566,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     }
   }
 
+  // 设置了过期时间：挂到过期清理器上，到点由后台删。
   if (!real_clock::is_zero(meta.delete_at)) {
     rgw_obj_index_key obj_key;
     obj.key.get_index_key(&obj_key);
@@ -3529,6 +3581,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   meta.canceled = false;
 
   /* update quota cache */
+  // 更新配额统计：新建对象算 "+1 个对象"，大小按新旧的差值算。
   if (meta.completeMultipart){
     store->quota_handler->update_stats(meta.bucket_owner, obj.bucket, (orig_exists ? 0 : 1),
                                      0, orig_size);
@@ -3543,6 +3596,8 @@ done_cancel:
   // if r == -ETIMEDOUT, rgw can't determine whether or not the rados op succeeded
   // we shouldn't be calling index_op->cancel() in this case
   // Instead, we should leave that pending entry in the index so than bucket listing can recover with check_disk_state() and cls_rgw_suggest_changes()
+  // 超时的时候无法确定写到底成没成：不能撤销索引 pending 项，
+  // 留着让桶列表的修复逻辑（check_disk_state）自己去核对。
   if (r != -ETIMEDOUT) {
     int ret = index_op->cancel(rctx.dpp, meta.remove_objs, rctx.y, log_op);
     if (ret < 0) {
@@ -3558,11 +3613,13 @@ done_cancel:
    * - object was removed (ENOENT)
    * should treat it as a success
    */
+  // 并发竞争的失败要分情况看：没带条件头时，这几种都算"写成功了"（别人先改了而已）。
   if (meta.if_match == NULL && meta.if_nomatch == NULL) {
     if (r == -ECANCELED || r == -ENOENT || r == -EEXIST) {
       r = 0;
     }
   } else {
+    // If-Match: "*" 表示"必须已存在"：对象没了 → 412；被并发改写 → 算成功。
     if (meta.if_match != NULL) {
       // only overwrite existing object
       if (strcmp(meta.if_match, "*") == 0) {
@@ -3574,6 +3631,7 @@ done_cancel:
       }
     }
 
+    // If-None-Match: "*" 表示"必须不存在"：已存在 → 412；刚好不存在 → 算成功。
     if (meta.if_nomatch != NULL) {
       // only create a new object
       if (strcmp(meta.if_nomatch, "*") == 0) {
@@ -3589,25 +3647,34 @@ done_cancel:
   return r;
 }
 
+/**
+ * 提交对象元数据：把 head 对象的数据/属性写下去，同时更新桶索引。
+ * 没有条件头时先按"对象不存在"快速创建，撞了 EEXIST 再走普通更新路径重试。
+ */
 int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
                                         map<string, bufferlist>& attrs, const req_context& rctx,
                                         jspan_context& trace, bool log_op)
 {
   RGWBucketInfo& bucket_info = target->get_bucket_info();
 
+  // 准备桶索引更新操作：head 写成功的同时要改索引（否则对象查不到）。
   RGWRados::Bucket bop(target->get_store(), bucket_info);
   RGWRados::Bucket::UpdateIndex index_op(&bop, target->get_obj());
   index_op.set_zones_trace(meta.zones_trace);
   
+  // 没带 If-Match / If-None-Match 条件：先假设对象不存在，走"独占创建"的快路径。
   bool assume_noent = (meta.if_match == NULL && meta.if_nomatch == NULL);
   int r;
   if (assume_noent) {
+    // 重点调用：真正执行 head 写 + 索引更新的事务。
     r = _do_write_meta(size, accounted_size, attrs, assume_noent, (void *)&index_op, rctx, trace, log_op);
+    // 对象已经存在（比如覆盖写/版本化），说明假设错了。
     if (r == -EEXIST) {
       assume_noent = false;
     }
   }
   if (!assume_noent) {
+    // 按"对象可能存在"的普通路径再来一次（会做覆盖/版本处理）。
     r = _do_write_meta(size, accounted_size, attrs, assume_noent, (void *)&index_op, rctx, trace, log_op);
   }
   return r;
