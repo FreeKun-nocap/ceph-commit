@@ -1203,6 +1203,13 @@ int publish_reserve(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+/**
+ * 对象写成功后，把 ObjectCreated 之类的通知真正发出去。
+ * 分两条路：
+ *  - 持久化 topic：把事件编码后塞进 2PC 队列（先预留过空间，现在提交），
+ *    由后台的推送协程慢慢发给订阅端；
+ *  - 非持久化 topic：当场同步 HTTP 推给订阅端，失败只记录。
+ */
 int publish_commit(rgw::sal::Object* obj,
 		   uint64_t size,
 		   const ceph::real_time& mtime,
@@ -1211,18 +1218,23 @@ int publish_commit(rgw::sal::Object* obj,
 		   reservation_t& res,
 		   const DoutPrefixProvider* dpp)
 {
+  // 每个匹配的 topic 都要发一份事件。
   for (auto& topic : res.topics) {
+    // 持久化 topic 但没预留到 res_id：说明预留阶段就放弃了，跳过。
     if (topic.cfg.dest.persistent &&
 	topic.res_id == cls_2pc_reservation::NO_ID) {
       // nothing to commit or already committed/aborted
       continue;
     }
     event_entry_t event_entry;
+    // 重点调用：填充事件内容（事件类型、bucket/object 信息、时间等）。
     populate_event(res, obj, size, mtime, etag, version, topic.event_type,
                    event_entry.event);
     event_entry.event.configurationId = topic.configurationId;
     event_entry.event.opaque_data = topic.cfg.opaque_data;
     if (topic.cfg.dest.persistent) { 
+      // 持久化路径：事件连同推送目标、重试策略一起打包，
+      // 真正发出去是后台协程的事。
       event_entry.push_endpoint = std::move(topic.cfg.dest.push_endpoint);
       event_entry.push_endpoint_args =
 	std::move(topic.cfg.dest.push_endpoint_args);
@@ -1233,9 +1245,11 @@ int publish_commit(rgw::sal::Object* obj,
       event_entry.retry_sleep_duration = topic.cfg.dest.retry_sleep_duration;
       bufferlist bl;
       encode(event_entry, bl);
+      // 选队列分片（本质上就是一个普通 RADOS 对象）。
       uint64_t target_shard = topic.shard_id;
       const auto shard_name = get_shard_name(topic.cfg.dest.persistent_queue, target_shard);  
       ldpp_dout(res.dpp, 1) << "INFO: target_shard: " << shard_name << dendl;   
+      // 实际事件比预留时估的大：得先作废旧的预留，再重新预留更大的。
       if (bl.length() > res.size) {
         // try to make a larger reservation, fail only if this is not possible
         ldpp_dout(dpp, 5) << "WARNING: committed size: " << bl.length()
@@ -1244,6 +1258,7 @@ int publish_commit(rgw::sal::Object* obj,
           " . trying to make a larger reservation on queue:" << shard_name
 			  << dendl;
         // first cancel the existing reservation
+        // 先中止原来的预留。
         librados::ObjectWriteOperation op;
         cls_2pc_queue_abort(op, topic.res_id);
         auto ret = rgw_rados_operate(
@@ -1258,6 +1273,7 @@ int publish_commit(rgw::sal::Object* obj,
           return ret;
         }
         // now try to make a bigger one
+        // 再按实际大小重新预留一次（2PC 的 prepare 阶段）。
 	buffer::list obl;
         int rval;
         op = librados::ObjectWriteOperation();
@@ -1269,8 +1285,10 @@ int publish_commit(rgw::sal::Object* obj,
           ldpp_dout(dpp, 1) << "ERROR: failed to reserve extra space on queue: "
 			    << shard_name
 			    << ". error: " << ret << dendl;
+          // 队列满了：转成 429，让客户端知道是限流而不是内部错误。
           return (ret == -ENOSPC) ? -ERR_RATE_LIMITED : ret;
         }
+        // 从返回结果里解析出新的预留 id。
         ret = cls_2pc_queue_reserve_result(obl, topic.res_id);
         if (ret < 0) {
           ldpp_dout(dpp, 1) << "ERROR: failed to parse reservation id for "
@@ -1278,10 +1296,13 @@ int publish_commit(rgw::sal::Object* obj,
           return ret;
         }
       }
+      // 重点调用：把事件数据提交到队列（2PC 的 commit 阶段），
+      // 真正入队成功后，后台推送协程才能看到它。
       std::vector<buffer::list> bl_data_vec{std::move(bl)};
       librados::ObjectWriteOperation op;
       cls_2pc_queue_commit(op, bl_data_vec, topic.res_id);
       topic.res_id = cls_2pc_reservation::NO_ID;
+      // 用 aio 提交，不在这里等结果；完成后回调里统计成功/失败。
       auto pcc_arg = make_unique<PublishCommitCompleteArg>(shard_name, dpp->get_cct());
       aio_completion_ptr completion{librados::Rados::aio_create_completion(pcc_arg.get(), publish_commit_completion)};
       auto& io_ctx = res.store->getRados()->get_notif_pool_ctx();
@@ -1291,10 +1312,13 @@ int publish_commit(rgw::sal::Object* obj,
         return ret;
       }
       // args will be released inside the callback
+      // 内存所有权交给回调，这里不能释放。
       pcc_arg.release();
     } else {
+      // 非持久化路径：当场建一个 HTTP 端点，直接把事件推出去。
       try {
         // TODO add endpoint LRU cache
+        // 每次新建 endpoint（注释里提到以后可以加缓存）。
         const auto push_endpoint = RGWPubSubEndpoint::create(
 	  topic.cfg.dest.push_endpoint,
 	  topic.cfg.dest.arn_topic,
@@ -1302,6 +1326,7 @@ int publish_commit(rgw::sal::Object* obj,
 	  dpp->get_cct());
         ldpp_dout(res.dpp, 20) << "INFO: push endpoint created: "
 			       << topic.cfg.dest.push_endpoint << dendl;
+        // 重点调用：同步推送事件给订阅端（HTTP webhook / Kafka 等）。
         const auto ret = push_endpoint->send(dpp, event_entry.event, res.yield);
         if (ret < 0) {
           ldpp_dout(dpp, 1)
@@ -1312,6 +1337,7 @@ int publish_commit(rgw::sal::Object* obj,
         }
         if (perfcounter) perfcounter->inc(l_rgw_pubsub_push_ok);
       } catch (const RGWPubSubEndpoint::configuration_error& e) {
+        // 端点配置有问题（地址写错之类），推送失败。
         ldpp_dout(dpp, 1) << "ERROR: failed to create push endpoint for sync "
                              "notification event  with  error: "
                           << e.what() << " event with " << event_entry << dendl;
