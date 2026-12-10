@@ -8140,14 +8140,22 @@ int RGWRados::Bucket::UpdateIndex::guard_reshard(const DoutPrefixProvider *dpp, 
   return 0;
 }
 
+/**
+ * 索引两阶段的准备：先在桶索引条目里插一个"待完成"标记。
+ * 标记带一个唯一 tag，complete 时凭这个 tag 把标记消掉。
+ */
 int RGWRados::Bucket::UpdateIndex::prepare(const DoutPrefixProvider *dpp, RGWModifyOp op, const string *write_tag,
                                            optional_yield y)
 {
+  // indexless 桶（没开桶索引）不用维护索引，直接当成功。
   if (blind) {
     return 0;
   }
   RGWRados *store = target->get_store();
 
+  // 生成这次操作的唯一标记：
+  // 有写事务的 tag（比如 OLH 写的 write_tag）就直接用，
+  // 否则随机 32 个字符。
   if (write_tag && write_tag->length()) {
     optag = string(write_tag->c_str(), write_tag->length());
   } else {
@@ -8156,13 +8164,16 @@ int RGWRados::Bucket::UpdateIndex::prepare(const DoutPrefixProvider *dpp, RGWMod
     }
   }
 
+  // 重点调用：把真正的索引操作包在 reshard 保护里（分片正在迁移时阻塞等待后重试）
   int r = guard_reshard(dpp, obj, nullptr, [&](BucketShard *bs) -> int {
+				   // 到索引分片对象上执行 CLS：插入 pending 标记。
 				   return store->cls_obj_prepare_op(dpp, *bs, op, optag, obj, y);
 				 }, y);
   if (r < 0) {
     return r;
   }
 
+  // 记下来已经准备过，后面 complete 不会再走一遍 prepare。
   prepared = true;
   return 0;
 }
@@ -10659,19 +10670,28 @@ bool RGWRados::process_expired_objects(const DoutPrefixProvider *dpp, optional_y
   return obj_expirer->inspect_all_shards(dpp, utime_t(), ceph_clock_now(), y);
 }
 
+/**
+ * 在桶索引分片对象上执行 prepare：用一个同步写操作插 pending 标记。
+ */
 int RGWRados::cls_obj_prepare_op(const DoutPrefixProvider *dpp, BucketShard& bs, RGWModifyOp op, string& tag,
                                  rgw_obj& obj, optional_yield y)
 {
+  // 埋点开关：打开后记录进入/退出和调用栈，排查索引事务问题用。
   const bool bitx = cct->_conf->rgw_bucket_index_transaction_instrumentation;
   ldout_bitx(bitx, dpp, 10) << "ENTERING " << __func__ << ": bucket-shard=" << bs << " obj=" << obj << " tag=" << tag << " op=" << op << dendl_bitx;
   ldout_bitx(bitx, dpp, 25) << "BACKTRACE: " << __func__ << ": " << ClibBackTrace(0) << dendl_bitx;
 
   ObjectWriteOperation o;
+  // 索引分片对象必须存在，不存在说明分片正在迁移/被删了，直接失败让上层重试。
   o.assert_exists(); // bucket index shard must exist
 
+  // 索引里存的对象 key（名字 + 版本 instance）。
   cls_rgw_obj_key key(obj.key.get_index_key_name(), obj.key.instance);
+  // 操作里带上 reshard 检查：分片在迁移中就让 OSD 返回 BUSY，客户端会等待重试。
   cls_rgw_guard_bucket_resharding(o, -ERR_BUSY_RESHARDING);
+  // 重点调用：把 op/tag/key 打包成 CLS 请求（真正插入 pending 标记在 OSD 端做）。
   cls_rgw_bucket_prepare_op(o, op, tag, key, obj.key.get_loc());
+  // 同步等待执行结果。
   int ret = bs.bucket_obj.operate(dpp, std::move(o), y);
   ldout_bitx(bitx, dpp, 10) << "EXITING " << __func__ << ": ret=" << ret << dendl_bitx;
   return ret;

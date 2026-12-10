@@ -928,12 +928,18 @@ static int guard_bucket_resharding(cls_method_context_t hctx,
   return 0;
 }
 
+/**
+ * OSD 端：在桶索引里给某个对象"占位"。
+ * 把这次操作（op + tag）记进条目的 pending_map，
+ * 真正的元数据（size/etag 等）等 complete 阶段再写。
+ */
 int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 {
   const ConfigProxy& conf = cls_get_config(hctx);
   const object_info_t& oi = cls_get_object_info(hctx);
 
   // bucket index transaction instrumentation
+  // 索引事务的埋点开关，打开后每一步都打日志。
   const bool bitx_inst =
     conf->rgw_bucket_index_transaction_instrumentation;
 
@@ -941,6 +947,7 @@ int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist 
 	       __func__, oi.soid.oid.name.c_str(), oi.soid.get_key().c_str());
 
   // decode request
+  // 解开客户端发来的参数：操作类型、tag、对象 key、locator。
   rgw_cls_obj_prepare_op op;
   auto iter = in->cbegin();
   try {
@@ -951,6 +958,7 @@ int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist 
     return -EINVAL;
   }
 
+  // tag 是后面 complete 时找回这条 pending 的唯一凭据，不能为空。
   if (op.tag.empty()) {
     CLS_LOG_BITX(bitx_inst, 1, "ERROR: %s: tag is empty", __func__);
     return -EINVAL;
@@ -960,6 +968,7 @@ int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist 
 	       "INFO: %s: request: op=%s name=%s tag=%s", __func__,
 	       modify_op_str(op.op).c_str(), op.key.to_string().c_str(), op.tag.c_str());
 
+  // 索引头：各分类的统计信息 + 分片版本 + reshard 状态。
   struct rgw_bucket_dir_header header;
   int rc = read_bucket_header(hctx, &header);
   if (rc < 0) {
@@ -967,16 +976,19 @@ int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist 
     return rc;
   }
 
+  // 分片正在迁移就不让写，客户端会稍后重试。
   rc = guard_bucket_resharding(hctx, header);
   if (rc < 0) {
     return rc;
   }
 
   // get on-disk state
+  // 读这个对象已存在的索引条目（可能还没有）。
   std::string idx;
 
   rgw_bucket_dir_entry entry;
   rc = read_key_entry(hctx, op.key, &idx, &entry);
+  // 除了"不存在"，其他错误都算真错误。
   if (rc < 0 && rc != -ENOENT) {
     CLS_LOG_BITX(bitx_inst, 1,
 		 "ERROR: %s could not read key entry, key=%s, rc=%d",
@@ -988,6 +1000,7 @@ int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist 
 
   rc = 0;
 
+  // 之前没有这个对象：先把条目的基本字段填上。
   if (noent) { // no entry, initialize fields
     entry.key = op.key;
     entry.ver = rgw_bucket_entry_ver();
@@ -996,6 +1009,7 @@ int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist 
   }
 
   // fill in proper state
+  // 准备一条 pending 记录：什么时候开始、什么状态、什么操作。
   rgw_bucket_pending_info info;
   info.timestamp = real_clock::now();
   info.state = CLS_RGW_STATE_PENDING_MODIFY;
@@ -1004,9 +1018,11 @@ int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist 
 	       "INFO: %s: inserting tag %s op %s into pending map for entry %s",
 	       __func__, op.tag.c_str(), modify_op_str(info.op).c_str(),
 	       entry.key.to_string().c_str());
+  // 重点：按 tag 记到 pending_map 里（同一个条目可以同时挂多个并发操作）。
   entry.pending_map.insert(pair<string, rgw_bucket_pending_info>(op.tag, info));
 
   // write out new key to disk
+  // 把改过的条目写回 omap；这一步成功了，"占位"才算落地。
   CLS_LOG_BITX(bitx_inst, 20,
 	       "INFO: %s: setting map entry at key=%s",
 	       __func__, escape_str(idx).c_str());

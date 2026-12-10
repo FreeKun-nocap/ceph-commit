@@ -85,9 +85,14 @@ void cls_rgw_bucket_update_stats(librados::ObjectWriteOperation& o,
   o.exec(RGW_CLASS, RGW_BUCKET_UPDATE_STATS, in);
 }
 
+/**
+ * 把 prepare 请求打包成对象类调用，挂到 librados 事务上。
+ * 这个函数只负责"装参数"，真正干活的是 OSD 里的对象类方法。
+ */
 void cls_rgw_bucket_prepare_op(ObjectWriteOperation& o, RGWModifyOp op, const string& tag,
                                const cls_rgw_obj_key& key, const string& locator)
 {
+  // 请求体：操作类型、唯一 tag、对象 key、locator。
   rgw_cls_obj_prepare_op call;
   call.op = op;
   call.tag = tag;
@@ -95,6 +100,8 @@ void cls_rgw_bucket_prepare_op(ObjectWriteOperation& o, RGWModifyOp op, const st
   call.locator = locator;
   bufferlist in;
   encode(call, in);
+  // 重点调用：RGW_CLASS 这个对象类里的 RGW_BUCKET_PREPARE_OP 方法，
+  // 由 OSD 在索引分片对象上执行。
   o.exec(RGW_CLASS, RGW_BUCKET_PREPARE_OP, in);
 }
 
