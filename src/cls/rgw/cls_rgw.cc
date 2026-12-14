@@ -1157,6 +1157,11 @@ static int complete_remove_obj(cls_method_context_t hctx,
   return ret;
 }
 
+/**
+ * OSD 端：索引两阶段的"完成"。
+ * 凭 tag 把 prepare 插的 pending 标记消掉，然后按操作类型
+ * （ADD/DEL/CANCEL）写真实条目、更新统计，最后写回索引头。
+ */
 int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 {
   const ConfigProxy& conf = cls_get_config(hctx);
@@ -1170,6 +1175,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
 	       __func__, oi.soid.oid.name.c_str(), oi.soid.get_key().c_str());
 
   // decode request
+  // 解开请求：操作类型、写版本、tag、对象 key、条目元数据、要顺手删的旧对象等。
   rgw_cls_obj_complete_op op;
   auto iter = in->cbegin();
   try {
@@ -1186,6 +1192,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
 	       (unsigned long)op.ver.pool, (unsigned long long)op.ver.epoch,
 	       op.tag.c_str());
 
+  // 读索引头（统计、reshard 状态）。
   rgw_bucket_dir_header header;
   int rc = read_bucket_header(hctx, &header);
   if (rc < 0) {
@@ -1194,17 +1201,21 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
     return -EINVAL;
   }
 
+  // 分片迁移中不让写。
   rc = guard_bucket_resharding(hctx, header);
   if (rc < 0) {
     return rc;
   }
 
+  // 读这个对象已有的索引条目（可能还没写过）。
   rgw_bucket_dir_entry entry;
+  // ondisk 标记：这次之前条目是不是已经在盘上。
   bool ondisk = true;
 
   std::string idx;
   rc = read_key_entry(hctx, op.key, &idx, &entry);
   if (rc == -ENOENT) {
+    // 之前没条目：就用请求里带来的信息当初始值。
     entry.key = op.key;
     entry.ver = op.ver;
     entry.meta = op.meta;
@@ -1217,14 +1228,18 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
     return rc;
   }
 
+  // 记下条目对应的索引版本。
   entry.index_ver = header.ver;
   /* resetting entry flags, entry might have been previously a delete
    * marker */
+  // 清掉旧标记（这条可能之前是删除标记）。
   entry.flags &= rgw_bucket_dir_entry::FLAG_VER;
 
+  // 重点：按 tag 从 pending_map 里消掉 prepare 插的那条标记。
   if (op.tag.size()) {
     auto pinter = entry.pending_map.find(op.tag);
     if (pinter == entry.pending_map.end()) {
+      // 找不到标记：prepare 阶段没做过，或已被清理，算失败。
       CLS_LOG_BITX(bitx_inst, 1,
 		   "ERROR: %s: couldn't find tag for pending operation with tag %s",
 		   __func__, op.tag.c_str());
@@ -1236,6 +1251,9 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
     entry.pending_map.erase(pinter);
   }
 
+  // 显式 CANCEL 就照办；否则做幂等校验：
+  // 这次的写版本不比条目上已有的新（旧写操作），一律改成 CANCEL 丢掉，
+  // 防止老版本把新数据盖回去。
   if (op.tag.size() && op.op == CLS_RGW_OP_CANCEL) {
     CLS_LOG_BITX(bitx_inst, 20, "INFO: %s: op is cancel", __func__);
   } else if (op.ver.pool == entry.ver.pool &&
@@ -1246,16 +1264,21 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
   }
 
   // controls whether remove_objs deletions are logged
+  // 同步日志开关：客户端要记、且同步没被人为停掉才记。
   const bool default_log_op = op.log_op && !header.syncstopped;
   // controls whether this operation is logged (depends on op.op and ondisk)
+  // 这次操作本身要不要记日志，下面按分支还会调整。
   bool log_op = default_log_op;
 
+  // 更新条目的写版本。
   entry.ver = op.ver;
+  // ---- 分支一：CANCEL ---- 只撤 pending，不写真实数据。
   if (op.op == CLS_RGW_OP_CANCEL) {
     log_op = false; // don't log cancelation
     if (op.tag.size()) {
       if (!entry.exists && entry.pending_map.empty()) {
         // a racing delete succeeded, and we canceled the last pending op
+        // 对象本就不存在，且最后一个 pending 也没了：条目没用了，直接删。
         CLS_LOG_BITX(bitx_inst, 20,
                      "INFO: %s: removing map entry with key=%s",
                      __func__, escape_str(idx).c_str());
@@ -1269,6 +1292,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
 
       } else {
         // we removed this tag from pending_map so need to write the changes
+        // 其他情况：条目还在用，把消掉 pending 的结果写回去就行。
         CLS_LOG_BITX(bitx_inst, 20,
                      "INFO: %s: setting map entry at key=%s",
                      __func__, escape_str(idx).c_str());
@@ -1282,21 +1306,26 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
       }
     }
   } // CLS_RGW_OP_CANCEL
+  // ---- 分支二：DEL ---- 删除对象。
   else if (op.op == CLS_RGW_OP_DEL) {
     // unaccount deleted entry
+    // 先把旧条目从统计里减掉（unaccount 只在条目真实存在时减）。
     unaccount_entry(header, entry);
 
     CLS_LOG_BITX(bitx_inst, 20,
 		 "INFO: %s: delete op, key=%s",
 		 __func__, escape_str(idx).c_str());
+    // 用删除请求带来的元数据（比如删除标记的 mtime）覆盖条目。
     entry.meta = op.meta;
     if (!ondisk) {
       // no entry to erase
+      // 盘上本来就没条目：没事可做，也不用记日志。
       CLS_LOG_BITX(bitx_inst, 20,
 		   "INFO: %s: key=%s not on disk, no action",
 		   __func__, escape_str(idx).c_str());
       log_op = false;
     } else if (!entry.pending_map.size()) {
+        // 没有任何未完成操作挡着：直接把条目从索引里删掉。
 	CLS_LOG_BITX(bitx_inst, 20,
 		     "INFO: %s: removing map entry with key=%s",
 		     __func__, escape_str(idx).c_str());
@@ -1308,6 +1337,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
         return rc;
       }
     } else {
+      // 还有别的写在 pending：条目先留着，只标记"对象已不存在"。
       entry.exists = false;
       CLS_LOG_BITX(bitx_inst, 20,
 		   "INFO: %s: setting map entry at key=%s",
@@ -1322,20 +1352,25 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
       }
     }
   } // CLS_RGW_OP_DEL
+  // ---- 分支三：ADD ---- 新建/覆盖写对象。
   else if (op.op == CLS_RGW_OP_ADD) {
     CLS_LOG_BITX(bitx_inst, 20,
 		 "INFO: %s: add op, key=%s",
 		 __func__, escape_str(idx).c_str());
     // unaccount overwritten entry
+    // 覆盖写：先把被覆盖的旧条目从统计里减掉。
     unaccount_entry(header, entry);
 
     rgw_bucket_dir_entry_meta& meta = op.meta;
+    // 对应分类的统计槽（主数据/多段 part 各算各的）。
     rgw_bucket_category_stats& stats = header.stats[meta.category];
     entry.meta = meta;
     entry.key = op.key;
     entry.exists = true;
+    // 记下这个对象最后一次写操作的 tag。
     entry.tag = op.tag;
     // account for new entry
+    // 再把新条目加进统计。
     stats.num_entries++;
     stats.total_size += meta.accounted_size;
     stats.total_size_rounded += cls_rgw_get_rounded_size(meta.accounted_size);
@@ -1343,6 +1378,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
     CLS_LOG_BITX(bitx_inst, 20,
 		 "INFO: %s: setting map entry at key=%s",
 		 __func__, escape_str(idx).c_str());
+    // 写回正式条目（pending 已在前面消掉）。
     rc = write_entry(hctx, entry, idx, header);
     if (rc < 0) {
       CLS_LOG_BITX(bitx_inst, 1,
@@ -1352,6 +1388,8 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
     }
   } // CLS_RGW_OP_ADD
 
+  // 需要记日志就往双向同步日志（bilog）追一条，
+  // 其他 zone 的数据同步就靠读这个日志。
   if (log_op) {
     rc = log_index_operation(hctx, op.key, op.op, op.tag, entry.meta.mtime,
 			     entry.ver, CLS_RGW_STATE_COMPLETE, header.ver,
@@ -1365,6 +1403,8 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
     }
   }
 
+  // 顺手清理这次操作带进来的"要删掉的旧对象条目"。
+  // 比如覆盖写时老对象的索引条目要在这里删掉。
   CLS_LOG_BITX(bitx_inst, 20, "INFO: %s: remove_objs.size()=%d",
 	       __func__, (int)op.remove_objs.size());
   for (const auto& remove_key : op.remove_objs) {
@@ -1373,6 +1413,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
 		 __func__, escape_str(remove_key.to_string()).c_str());
     rc = complete_remove_obj(hctx, header, remove_key);
     if (rc < 0) {
+      // 清理失败不致命：大不了留个孤儿条目，继续处理。
       CLS_LOG_BITX(bitx_inst, 1,
 		   "WARNING: %s: complete_remove_obj, failed to remove entry, "
 		   "name=%s read_index_entry ret=%d, continuing",
@@ -1381,6 +1422,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
     }
   } // remove loop
 
+  // 最后把统计写回索引头（调用者改动 header 的地方都攒到这里落盘）。
   CLS_LOG_BITX(bitx_inst, 20,
 	       "INFO: %s: writing bucket header", __func__);
   rc = write_bucket_header(hctx, &header);

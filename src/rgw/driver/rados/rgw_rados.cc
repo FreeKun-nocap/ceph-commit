@@ -8178,6 +8178,10 @@ int RGWRados::Bucket::UpdateIndex::prepare(const DoutPrefixProvider *dpp, RGWMod
   return 0;
 }
 
+/**
+ * 索引两阶段的完成：把真实元数据打包成索引条目，
+ * 发给 OSD 用 prepare 时那个 tag 把 pending 标记换成正式条目。
+ */
 int RGWRados::Bucket::UpdateIndex::complete(const DoutPrefixProvider *dpp, int64_t poolid, uint64_t epoch,
                                             uint64_t size, uint64_t accounted_size,
                                             const ceph::real_time& ut, const string& etag,
@@ -8190,20 +8194,24 @@ int RGWRados::Bucket::UpdateIndex::complete(const DoutPrefixProvider *dpp, int64
                                             bool appendable,
                                             bool log_op)
 {
+  // indexless 桶（没开桶索引）同样直接跳过。
   if (blind) {
     return 0;
   }
   RGWRados *store = target->get_store();
   BucketShard *bs = nullptr;
 
+  // 拿索引分片对象（和 prepare 时是同一个）。
   int ret = get_bucket_shard(&bs, dpp, y);
   if (ret < 0) {
     ldpp_dout(dpp, 5) << "failed to get BucketShard object: ret=" << ret << dendl;
     return ret;
   }
 
+  // 组装索引条目：这就是以后 LIST/HEAD 从索引里读到的信息。
   rgw_bucket_dir_entry ent;
   obj.key.get_index_key(&ent.key);
+  // 填条目字段：大小、修改时间、etag、存储类、归属、可追加标记。
   ent.meta.size = size;
   ent.meta.accounted_size = accounted_size;
   ent.meta.mtime = ut;
@@ -8217,10 +8225,13 @@ int RGWRados::Bucket::UpdateIndex::complete(const DoutPrefixProvider *dpp, int64
   ent.meta.content_type = content_type;
   ent.meta.appendable = appendable;
 
+  // 需要记双区同步日志吗：只有多站点且要求记数据日志时才记。
   bool add_log = log_op && store->svc.zone->need_to_log_data();
 
+  // 重点调用：发 CLS 完成操作（异步发，不在这里等结果）。
   ret = store->cls_obj_complete_add(*bs, obj, optag, poolid, epoch, ent, category, remove_objs, bilog_flags, zones_trace, add_log);
   if (add_log) {
+    // 再往 datalog 追一条，通知其他 zone 有新变更（跨区同步的触发源）。
     ret = add_datalog_entry(dpp, store->svc.datalog_rados,
 			    target->bucket_info, bs->shard_id, y);
   }
@@ -10697,12 +10708,17 @@ int RGWRados::cls_obj_prepare_op(const DoutPrefixProvider *dpp, BucketShard& bs,
   return ret;
 }
 
+/**
+ * 索引完成操作的真正发包：把条目元数据和版本号打包成 CLS 请求，
+ * 用 aio 异步发给索引分片对象；失败（尤其 reshard 中）由完成管理器自动重试。
+ */
 int RGWRados::cls_obj_complete_op(BucketShard& bs, const rgw_obj& obj, RGWModifyOp op, string& tag,
                                   int64_t pool, uint64_t epoch,
                                   rgw_bucket_dir_entry& ent, RGWObjCategory category,
                                   list<rgw_obj_index_key> *remove_objs, uint16_t bilog_flags,
                                   rgw_zone_set *_zones_trace, bool log_op)
 {
+  // 埋点开关：记录进入/退出和调用栈。
   const bool bitx = cct->_conf->rgw_bucket_index_transaction_instrumentation;
   ldout_bitx_c(bitx, cct, 10) << "ENTERING " << __func__ << ": bucket-shard=" << bs <<
     " obj=" << obj << " tag=" << tag << " op=" << op <<
@@ -10711,30 +10727,41 @@ int RGWRados::cls_obj_complete_op(BucketShard& bs, const rgw_obj& obj, RGWModify
   ldout_bitx_c(bitx, cct, 25) << "BACKTRACE: " << __func__ << ": " << ClibBackTrace(0) << dendl_bitx;
 
   ObjectWriteOperation o;
+  // 索引分片对象必须存在（迁移中可能暂时没了，靠后面的重试兜底）。
   o.assert_exists(); // bucket index shard must exist
 
+  // 条目元数据（大小/mtime/etag 等），类别单独补上。
   rgw_bucket_dir_entry_meta dir_meta;
   dir_meta = ent.meta;
   dir_meta.category = category;
 
+  // 复制追踪链：记录这次变更经过哪些 zone，防循环同步。
   rgw_zone_set zones_trace;
   if (_zones_trace) {
     zones_trace = *_zones_trace;
   }
+  // 把自己这一站也加进去。
   zones_trace.insert(svc.zone->get_zone().id, bs.bucket.get_key());
 
+  // 写版本号（pool + epoch）：CLS 端靠它判断新旧，旧版本会被当 CANCEL 丢掉。
   rgw_bucket_entry_ver ver;
   ver.pool = pool;
   ver.epoch = epoch;
   cls_rgw_obj_key key(ent.key.name, ent.key.instance);
+  // 操作里带 reshard 检查：迁移中 OSD 直接返回 BUSY。
   cls_rgw_guard_bucket_resharding(o, -ERR_BUSY_RESHARDING);
+  // 重点调用：打包 CLS 请求（消 pending 标记 + 写入真实条目 + 记双区日志）。
   cls_rgw_bucket_complete_op(o, op, tag, ver, key, dir_meta, remove_objs,
                              log_op, bilog_flags, &zones_trace, obj.key.get_loc());
+  // 先在完成管理器里登记这次请求，拿到配的 aio 完成回调。
+  // 回调会看结果：成功就结束，BUSY_RESHARDING 会自动重试。
   complete_op_data *arg;
   index_completion_manager->create_completion(obj, op, tag, ver, key, dir_meta, remove_objs,
                                               log_op, bilog_flags, &zones_trace, &arg);
   librados::AioCompletion *completion = arg->rados_completion;
+  // 重点调用：异步发出，不在这里等结果。
   int ret = bs.bucket_obj.aio_operate(arg->rados_completion, &o);
+  // 回调里可能已经把 arg 释放了，所以这里只能释放句柄，不能再碰 arg。
   completion->release(); /* can't reference arg here, as it might have already been released */
 
   ldout_bitx_c(bitx, cct, 10) << "EXITING " << __func__ << ": ret=" << ret << dendl_bitx;
