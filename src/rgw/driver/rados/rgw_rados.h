@@ -1083,6 +1083,8 @@ public:
 
       explicit List(RGWRados::Bucket *_target) : target(_target) {}
 
+      // 列桶入口：按是否允许无序分流到两条路径。
+      // 无序是快路径（不要求字典序），默认走有序。
       int list_objects(const DoutPrefixProvider *dpp, int64_t max,
 		       std::vector<rgw_bucket_dir_entry> *result,
 		       std::map<std::string, bool> *common_prefixes,

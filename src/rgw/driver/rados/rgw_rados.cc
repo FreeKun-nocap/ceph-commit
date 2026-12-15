@@ -1922,6 +1922,11 @@ int RGWRados::Bucket::update_bucket_id(const string& new_bucket_id, const DoutPr
  * is_truncated: if number of objects in the bucket is bigger than
  * max, then truncated.
  */
+/**
+ * 有序列桶（S3 ListObjects 的默认路径）：
+ * 按字典序从索引读条目，逐条过滤 namespace/prefix，
+ * 用 delimiter 聚合出公共前缀，按 max 截断、用 marker 翻页。
+ */
 int RGWRados::Bucket::List::list_objects_ordered(
   const DoutPrefixProvider *dpp,
   int64_t max_p,
@@ -1932,26 +1937,35 @@ int RGWRados::Bucket::List::list_objects_ordered(
 {
   RGWRados *store = target->get_store();
   CephContext *cct = store->ctx();
+  // 指定分片时只查那一个分片，否则 -1 表示所有分片归并。
   int shard_id = target->get_shard_id();
+  // 当前索引布局（分片数、generation），下面取数要用。
   const auto& current_index = target->get_bucket_info().layout.current_index;
 
+  // 已经收下的结果数。
   int count = 0;
+  // 还有下一页吗（乐观假设：有）。
   bool truncated = true;
+  // OSD 端（CLS）有没有做过 delimiter 过滤。
   bool cls_filtered = false;
+  // 本次最多返回多少条：防客户端传负数/超大值把内存打爆。
   const int64_t max = // protect against memory issues and negative vals
     std::min(bucket_list_objects_absolute_max, std::max(int64_t(0), max_p));
+  // 一次向 OSD 预读多少条：至少要够 max，配置还能再放大点。
   int read_ahead = std::max(cct->_conf->rgw_list_bucket_min_readahead, max);
 
   result->clear();
 
   // use a local marker; either the marker will have a previous entry
   // or it will be empty; either way it's OK to copy
+  // 起点 marker 换算成索引 key 口径（带 namespace）；翻页从它后面开始。
   rgw_obj_key marker_obj(params.marker.name,
 			 params.marker.instance,
 			 params.ns.empty() ? params.marker.ns : params.ns);
   rgw_obj_index_key cur_marker;
   marker_obj.get_index_key(&cur_marker);
 
+  // 终点 marker 同理：列到它为止（它之后的不要）。
   rgw_obj_key end_marker_obj(params.end_marker.name,
 			     params.end_marker.instance,
 			     params.ns.empty() ? params.end_marker.ns : params.ns);
@@ -1959,15 +1973,19 @@ int RGWRados::Bucket::List::list_objects_ordered(
   end_marker_obj.get_index_key(&cur_end_marker);
   const bool cur_end_marker_valid = !params.end_marker.empty();
 
+  // 前缀也转成索引 key 口径（索引里的 key 编码和对象名不完全一样）。
   rgw_obj_key prefix_obj(params.prefix);
   prefix_obj.set_ns(params.ns);
   std::string cur_prefix = prefix_obj.get_index_key_name();
   std::string after_delim_s; /* needed in !params.delim.empty() AND later */
 
   if (!params.delim.empty()) {
+    // delimiter 对应的"上界"字符串：要跳过整个公共前缀时推到它后面就完事。
     after_delim_s = cls_rgw_after_delim(params.delim);
     /* if marker points at a common prefix, fast forward it into its
      * upper bound string */
+    // 翻页 marker 正好停在某个公共前缀中间：直接快进到该前缀末尾之后，
+    // 免得下一页把同一组前缀又列一遍。
     int delim_pos = cur_marker.name.find(params.delim, cur_prefix.size());
     if (delim_pos >= 0) {
       string s = cur_marker.name.substr(0, delim_pos);
@@ -1979,13 +1997,16 @@ int RGWRados::Bucket::List::list_objects_ordered(
   // we'll stop after this many attempts as long we return at least
   // one entry; but we will also go beyond this number of attempts
   // until we return at least one entry
+  // 最多试这么多次：前提是至少已返回一条；否则继续试到凑够一条。
   constexpr uint16_t SOFT_MAX_ATTEMPTS = 8;
 
   rgw_obj_index_key prev_marker;
+  // 外层循环：每次向 OSD 取一批，直到凑够结果或列完。
   for (uint16_t attempt = 1; /* empty */; ++attempt) {
     ldpp_dout(dpp, 20) << __func__ <<
       ": starting attempt " << attempt << dendl;
 
+    // marker 没往前走说明取数没进展（全被过滤掉了），别死循环。
     if (attempt > 1 && prev_marker == cur_marker) {
       // we've failed to make forward progress
       ldpp_dout(dpp, 0) << "ERROR: " << __func__ <<
@@ -1996,8 +2017,10 @@ int RGWRados::Bucket::List::list_objects_ordered(
     }
     prev_marker = cur_marker;
 
+    // 一次取一批（key 有序的 map），数量 = 预读量里还缺的部分。
     ent_map_t ent_map;
     ent_map.reserve(read_ahead);
+    // 重点调用：向索引分片要数据（多分片时内部归并排序），顺带更新 cur_marker。
     int r = store->cls_bucket_list_ordered(dpp,
                                            target->get_bucket_info(),
                                            current_index,
@@ -2018,6 +2041,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
       return r;
     }
 
+    // 逐条过一遍这批结果，决定收下/跳过/分组。
     for (auto eiter = ent_map.begin(); eiter != ent_map.end(); ++eiter) {
       rgw_bucket_dir_entry& entry = eiter->second;
       rgw_obj_index_key index_key = entry.key;
@@ -2026,6 +2050,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
       ldpp_dout(dpp, 20) << __func__ <<
 	": considering entry " << entry.key << dendl;
 
+      // 把索引 key 解回对象名（名字里编码了 namespace 等信息）。
       /* note that parse_raw_oid() here will not set the correct
        * object's instance, as rgw_obj_index_key encodes that
        * separately. We don't need to set the instance because it's
@@ -2039,16 +2064,20 @@ int RGWRados::Bucket::List::list_objects_ordered(
         continue;
       }
 
+      // 名字对不上请求的命名空间吗。
       bool matched_ns = (obj.ns == params.ns);
+      // 不列版本时，隐藏条目（比如被删的旧版本）跳过。
       if (!params.list_versions && !entry.is_visible()) {
         ldpp_dout(dpp, 10) << __func__ <<
 	  ": skipping not visible entry \"" << entry.key << "\"" << dendl;
         continue;
       }
 
+      // namespace 不匹配的处理。
       if (params.enforce_ns && !matched_ns) {
         if (!params.ns.empty()) {
           /* we've iterated past the namespace we're searching -- done now */
+          // 指定了 namespace 且已越过它的范围：整个列表结束。
           truncated = false;
 	  ldpp_dout(dpp, 10) << __func__ <<
 	    ": finished due to getting past requested namespace \"" <<
@@ -2069,6 +2098,11 @@ int RGWRados::Bucket::List::list_objects_ordered(
 	  // be five distinct and meaningful regions in the lexical
 	  // ordering of entries, which we'll use examples to help
 	  // illustrate:
+          // 我们要列的是空命名空间，但已经走进带命名空间的条目区了。
+          // 这些条目在索引里连成一片（"_命名空间_名字"），
+          // 与其一条条跳，不如直接把 marker 推到整片后面，一次跳过。
+          // 按字典序它们分成几个连续区域（详见原注释的 5 个区域），
+          // 这里用两个魔法 marker 把当前区域整体推过去。
 
 	  // 1. FOOBAR (regular pre-underscore)
 	  // 2. _BAZ_foobar (namespaced, with namespace pre-underscore)
@@ -2086,14 +2120,17 @@ int RGWRados::Bucket::List::list_objects_ordered(
 	    // underscore, so we'll set the marker to the
 	    // caret/circumflex followed by 0xFF, so the key after can
 	    // be in the double underscore range.
+	    // 在区域 2（命名空间名首字母 < '_'）：推到区域 3 的开头。
 	    potential_marker = rgw_obj_index_key("_^\xFF");
 	  } else {
 	    // we're passed the escaped underscore region (i.e.,
 	    // starting with two underscores), so we can skip past the
 	    // underscore region
+	    // 在区域 4：直接推过整个下划线区域，到普通条目那片。
 	    potential_marker = rgw_obj_index_key("_\xFF");
 	  }
 
+	  // marker 确实往前走了才跳，然后重新向 OSD 取一批。
 	  if (cur_marker < potential_marker) {
 	    ldpp_dout(dpp, 20) << __func__ <<
 	      ": skipping past region of namespaced entries, starting with \"" <<
@@ -2104,12 +2141,14 @@ int RGWRados::Bucket::List::list_objects_ordered(
 	}
 
         // we're skipping past namespaced objects
+        // 跳不过整段时就一条条跳过这些带命名空间的对象。
 	ldpp_dout(dpp, 20) << __func__ <<
 	  ": skipping past individual namespaced entry \"" << entry.key <<
 	  "\"" << dendl;
         continue;
       }
 
+      // 撞到 end_marker：列表到此为止。
       if (cur_end_marker_valid && cur_end_marker <= index_key) {
         truncated = false;
 	ldpp_dout(dpp, 10) << __func__ <<
@@ -2118,11 +2157,13 @@ int RGWRados::Bucket::List::list_objects_ordered(
         goto done;
       }
 
+      // 收下这条之前先把翻页位置记好：下次请求从它接着列。
       if (count < max) {
 	params.marker = index_key;
 	next_marker = index_key;
       }
 
+      // 调用方自带的过滤器（比如按权限筛）说不行就跳过。
       if (params.access_list_filter &&
 	  !params.access_list_filter(obj.name, index_key.name)) {
 	ldpp_dout(dpp, 20) << __func__ <<
@@ -2131,6 +2172,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
         continue;
       }
 
+      // 名字不匹配请求前缀的跳过（CLS 只做了粗过滤，这里再精确筛）。
       if (params.prefix.size() &&
 	  0 != obj.name.compare(0, params.prefix.size(), params.prefix)) {
 	ldpp_dout(dpp, 20) << __func__ <<
@@ -2139,6 +2181,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
         continue;
       }
 
+      // delimiter 分组：名字里（前缀之后）找到分隔符，就归到公共前缀里。
       if (!params.delim.empty()) {
 	const int delim_pos = obj.name.find(params.delim, params.prefix.size());
 	if (delim_pos >= 0) {
@@ -2149,6 +2192,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
 	    // OSD that does filtering on the CLS side should only
 	    // find one delimiter at the end if it finds any after the
 	    // prefix
+	    // 新版 OSD：CLS 端已经过滤过了，能到这的只剩"公共前缀"条目。
 	    if (delim_pos !=
 		int(obj.name.length() - params.delim.length())) {
 	      ldpp_dout(dpp, 0) << "WARNING: " << __func__ <<
@@ -2157,6 +2201,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
 		", prefix=" << params.prefix << dendl;
 	    }
 	    if (common_prefixes) {
+	      // 收下的公共前缀也占一个名额，够了就截断。
 	      if (count >= max) {
 		truncated = true;
 		ldpp_dout(dpp, 10) << __func__ <<
@@ -2166,10 +2211,12 @@ int RGWRados::Bucket::List::list_objects_ordered(
 		goto done;
 	      }
 
+	      // 记下这个公共前缀（值 true 是历史遗留的占位）。
 	      (*common_prefixes)[obj.name] = true;
 	      count++;
 	    }
 
+	    // 公共前缀不算对象，不进 result，继续看下一条。
 	    ldpp_dout(dpp, 20) << __func__ <<
 	      ": finished entry with common prefix \"" << entry.key <<
 	      "\" so continuing loop (cls filtered)" << dendl;
@@ -2180,13 +2227,16 @@ int RGWRados::Bucket::List::list_objects_ordered(
 	    // must do the filtering; once we reach version 16 of ceph,
 	    // this code can be removed along with the conditional that
 	    // can lead this way
+            // 老版 OSD：CLS 没做过滤，这里自己把同一前缀的多条收成一个前缀。
 
 	    /* extract key -with trailing delimiter- for CommonPrefix */
+	    // 取"前缀 + 分隔符"当公共前缀的名字。
 	    string prefix_key =
 	      obj.name.substr(0, delim_pos + params.delim.length());
 
 	    if (common_prefixes &&
 		common_prefixes->find(prefix_key) == common_prefixes->end()) {
+	      // 同一前缀第一次遇到才计数（后面的同类条目直接跳）。
 	      if (count >= max) {
 		truncated = true;
 		ldpp_dout(dpp, 10) << __func__ <<
@@ -2209,6 +2259,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
 	} // if a delimiter was found after prefix
       } // if a delimiter was passed in
 
+      // 名额用完了：标 truncated，收工。
       if (count >= max) {
         truncated = true;
 	ldpp_dout(dpp, 10) << __func__ <<
@@ -2218,6 +2269,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
         goto done;
       }
 
+      // 普通对象：收进结果集。
       ldpp_dout(dpp, 20) << __func__ <<
 	": adding entry " << entry.key << " to result" << dendl;
 
@@ -2229,6 +2281,8 @@ int RGWRados::Bucket::List::list_objects_ordered(
     // the OSD that don't do delimiter filtering on the CLS side; once
     // we reach version 16 of ceph, the following conditional and the
     // code within can be removed
+    // 老版 OSD 兼容：这批条目里同一公共前缀下的对象没被 CLS 合并，
+    // 得把 marker 快进到该前缀之后，下一批才不会重复扫它们。
     if (!cls_filtered && !params.delim.empty()) {
       int marker_delim_pos =
 	cur_marker.name.find(params.delim, cur_prefix.size());
@@ -2240,6 +2294,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
         ldpp_dout(dpp, 20) << __func__ <<
 	  ": skip_after_delim=" << skip_after_delim << dendl;
 
+        // 快进后确实更靠后才更新 marker。
         if (skip_after_delim > cur_marker.name) {
           cur_marker = skip_after_delim;
           ldpp_dout(dpp, 20) << __func__ <<
@@ -2253,6 +2308,8 @@ int RGWRados::Bucket::List::list_objects_ordered(
       ": end of outer loop, truncated=" << truncated <<
       ", count=" << count << ", attempt=" << attempt << dendl;
 
+    // 退出条件一：列完了，或者收下的条目够一半了
+    //（S3/Swift 都允许一次少返回一些）。
     if (!truncated || count >= (max + 1) / 2) {
       // if we finished listing, or if we're returning at least half the
       // requested entries, that's enough; S3 and swift protocols allow
@@ -2263,6 +2320,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
 	" of " << max << ")" << dendl;
       break;
     } else if (attempt > SOFT_MAX_ATTEMPTS && count >= 1) {
+      // 退出条件二：试了很多轮还是零星几条，也别再耗了，有多少返多少。
       // if we've made at least 8 attempts and we have some, but very
       // few, results, return with what we have
       ldpp_dout(dpp, 10) << __func__ <<
@@ -2274,6 +2332,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
 
 done:
 
+  // 告诉调用方还有没有下一页。
   if (is_truncated) {
     *is_truncated = truncated;
   }

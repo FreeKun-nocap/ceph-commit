@@ -894,14 +894,22 @@ std::unique_ptr<Object> RadosBucket::get_object(const rgw_obj_key& k)
   return std::make_unique<RadosObject>(this->store, k, this);
 }
 
+/**
+ * sal 层的列桶转发：把查询条件从通用参数搬进 RGWRados 的列表操作对象，
+ * 调 list_objects 去索引读条目，再把翻页 marker 带回来。
+ */
 int RadosBucket::list(const DoutPrefixProvider* dpp, ListParams& params, int max, ListResults& results, optional_yield y)
 {
+  // 组装桶级操作对象（带上桶信息）。
   RGWRados::Bucket target(store->getRados(), get_info());
+  // 指定了分片就只查那一个索引分片（管理员/调试用）。
   if (params.shard_id >= 0) {
     target.set_shard_id(params.shard_id);
   }
   RGWRados::Bucket::List list_op(&target);
 
+  // 参数搬家：prefix/delim/marker/end_marker、命名空间、过滤器、版本列表、无序开关。
+  // ns 是对象命名空间（普通/多段 part 各自的空间）。
   list_op.params.prefix = params.prefix;
   list_op.params.delim = params.delim;
   list_op.params.marker = params.marker;
@@ -914,8 +922,10 @@ int RadosBucket::list(const DoutPrefixProvider* dpp, ListParams& params, int max
   list_op.params.list_versions = params.list_versions;
   list_op.params.allow_unordered = params.allow_unordered;
 
+  // 重点调用：真正去索引读条目（分片合并、排序、截断都在这里面）。
   int ret = list_op.list_objects(dpp, max, &results.objs, &results.common_prefixes, &results.is_truncated, y);
   if (ret >= 0) {
+    // 把翻页 marker 交出去：客户端下次请求带它就能接着往后列。
     results.next_marker = list_op.get_next_marker();
     params.marker = results.next_marker;
   }

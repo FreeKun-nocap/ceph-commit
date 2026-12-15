@@ -3499,13 +3499,19 @@ void RGWListBucket::pre_exec()
   rgw_bucket_object_pre_exec(s);
 }
 
+/**
+ * 列桶（ListObjects）的主流程：校验桶和参数，把请求条件打包后
+ * 交给 sal 层去索引里读条目，最后拿回对象列表和公共前缀。
+ */
 void RGWListBucket::execute(optional_yield y)
 {
+  // 桶不存在：404。
   if (!s->bucket_exists) {
     op_ret = -ERR_NO_SUCH_BUCKET;
     return;
   }
 
+  // indexless 桶（没开桶索引）没法列：列表全靠索引，没索引就无从查起。
   if (const auto& current_index = s->bucket->get_info().layout.current_index;
       current_index.layout.type == rgw::BucketIndexType::Indexless) {
     s->err.message = "Indexless buckets cannot be listed";
@@ -3513,6 +3519,7 @@ void RGWListBucket::execute(optional_yield y)
     return;
   }
 
+  // 无序列表（快路径）不支持 delimiter 分组，参数冲突直接拒绝。
   if (allow_unordered && !delimiter.empty()) {
     ldpp_dout(this, 0) <<
       "ERROR: unordered bucket listing requested with a delimiter" << dendl;
@@ -3520,6 +3527,7 @@ void RGWListBucket::execute(optional_yield y)
     return;
   }
 
+  // 需要桶用量统计就顺手加载（比如带 ?stats 之类的请求），失败就只是不返回统计。
   if (need_container_stats()) {
     stats.emplace();
     if (int ret = load_bucket_stats(this, y, *s->bucket, *stats); ret < 0) {
@@ -3527,6 +3535,7 @@ void RGWListBucket::execute(optional_yield y)
     }
   }
 
+  // 把查询条件打包：前缀、分隔符、起止 marker、是否列版本、是否允许无序、指定分片。
   rgw::sal::Bucket::ListParams params;
   params.prefix = prefix;
   params.delim = delimiter;
@@ -3536,6 +3545,7 @@ void RGWListBucket::execute(optional_yield y)
   params.allow_unordered = allow_unordered;
   params.shard_id = shard_id;
 #ifdef WITH_RADOSGW_D4N
+  // D4N 缓存模式：带 x-rgw-cache-request 头表示"只查缓存、不回源"。
   if (s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST") && (g_conf().get_val<std::string>("rgw_filter") == "d4n")) {
     dynamic_cast<rgw::sal::D4NFilterBucket*>(s->bucket.get())->set_cache_request();
   }
@@ -3543,14 +3553,17 @@ void RGWListBucket::execute(optional_yield y)
 
   rgw::sal::Bucket::ListResults results;
 
+  // 重点调用：真正去桶索引读条目（下一层 RadosBucket::list）。
   op_ret = s->bucket->list(this, params, max, results, y);
   if (op_ret >= 0) {
+    // 记下翻页 marker 和是否还有下一页，响应时给客户端用。
     next_marker = results.next_marker;
     is_truncated = results.is_truncated;
     objs = std::move(results.objs);
     common_prefixes = std::move(results.common_prefixes);
   }
 
+  // 打点：列表请求计数 + 耗时统计。
   auto counters = rgw::op_counters::get(s);
   rgw::op_counters::inc(counters, l_rgw_op_list_obj, 1);
   rgw::op_counters::tinc(counters, l_rgw_op_list_obj_lat, s->time_elapsed());
