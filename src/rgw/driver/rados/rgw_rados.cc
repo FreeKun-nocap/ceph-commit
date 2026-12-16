@@ -10905,6 +10905,11 @@ uint32_t RGWRados::calc_ordered_bucket_list_per_shard(uint32_t num_entries,
 }
 
 
+/**
+ * 有序列桶的取数核心：向所有（或指定的）索引分片各发一次 CLS 列表请求，
+ * 把各分片的返回按 key 归并排序，处理坏条目修复、截断，
+ * 把前 num_entries 个条目装进 m。
+ */
 int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
                                       RGWBucketInfo& bucket_info,
                                       const rgw::bucket_index_layout_generation& idx_layout,
@@ -10922,13 +10927,17 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
                                       optional_yield y,
 				      RGWBucketListNameFilter force_check_filter)
 {
+  // 索引事务埋点开关。
   const bool bitx = cct->_conf->rgw_bucket_index_transaction_instrumentation;
 
+  // expansion_factor 是外层重试次数：每次重试让每片多读的条数指数放大，
+  // 用来对付"前面读了但被过滤掉/命名空间条目太多"的情况。
   /* expansion_factor allows the number of entries to read to grow
    * exponentially; this is used when earlier reads are producing too
    * few results, perhaps due to filtering or to a series of
    * namespaced entries */
 
+  // 打入口日志（桶、marker、前缀、分隔符、分片、条数等信息）。
   ldout_bitx(bitx, dpp, 10) << "ENTERING " << __func__ << ": " << bucket_info.bucket <<
     " start_after=\"" << start_after.to_string() <<
     "\", prefix=\"" << prefix <<
@@ -10942,13 +10951,16 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
     (force_check_filter ? "set" : "unset") << dendl_bitx;
   ldout_bitx(bitx, dpp, 25) << "BACKTRACE: " << __func__ << ": " << ClibBackTrace(0) << dendl_bitx;
 
+  // 清空结果 map（key 是条目名，value 是目录条目）。
   m.clear();
 
+  // 待查的分片对象，key = 分片号，value = 该分片的 RADOS 对象名（oid）。
   librados::IoCtx index_pool;
   // key   - oid (for different shards if there is any)
   // value - list result for the corresponding oid (shard), it is filled by
   //         the AIO callback
   std::map<int, std::string> shard_oids;
+  // 重点调用：打开桶索引池，算出每个分片对象名（指定 shard_id 时只有那一个）。
   int r = svc.bi_rados->open_bucket_index(dpp, bucket_info, shard_id, idx_layout,
 					  &index_pool, &shard_oids,
 					  nullptr);
@@ -10958,6 +10970,7 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
     return r;
   }
 
+  // 分片数量，0 说明桶索引状态坏了。
   const uint32_t shard_count = shard_oids.size();
   if (shard_count == 0) {
     ldpp_dout(dpp, 0) << "ERROR: " << __func__ <<
@@ -10966,6 +10979,10 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
     return -ERR_INVALID_BUCKET_STATE;
   }
 
+  // 每个分片该读多少条：
+  //  - 第一次（expansion_factor == 0）按"球进盒子"估算；
+  //  - 重试时按 2 的幂放大（最多 1024 倍），上限不超过 num_entries；
+  //  - 再大就直接每片读满 num_entries。
   uint32_t num_entries_per_shard;
   if (expansion_factor == 0) {
     num_entries_per_shard =
@@ -10980,6 +10997,7 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
     num_entries_per_shard = num_entries;
   }
 
+  // 算出来是 0 也不行（比如分片数异常）。
   if (num_entries_per_shard == 0) {
     ldpp_dout(dpp, 0) << "ERROR: " << __func__ <<
       ": unable to calculate the number of entries to read from each "
@@ -10994,13 +11012,17 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
 
   auto& ioctx = index_pool;
 
+  // 注意：check_disk_state() 依赖 ioctx.get_last_version() 拿索引版本，
+  // 但这里发的是异步批量请求，拿不到那个值，所以只填 pool id。
   // XXX: check_disk_state() relies on ioctx.get_last_version() but that
   // returns 0 because CLSRGWIssueBucketList doesn't make any synchonous calls
   rgw_bucket_entry_ver index_ver;
   index_ver.pool = ioctx.get_id();
 
+  // 各分片的列表结果（key = 分片号）；start_after_key 是翻页起点。
   std::map<int, rgw_cls_list_ret> shard_list_results;
   cls_rgw_obj_key start_after_key(start_after.name, start_after.instance);
+  // 重点调用：给每个分片并发发 CLS 列表请求，按分片号把结果收齐。
   r = svc.bi_rados->list_objects(dpp, y, ioctx, shard_oids, start_after_key,
                                  prefix, delimiter, num_entries_per_shard,
                                  list_versions, shard_list_results);
@@ -11012,6 +11034,8 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
   }
 
   // to manage the iterators through each shard's list results
+  // 每个分片一个"游标"：在这个分片自己的有序结果里往后走，
+  // 随时能给出当前最小的那个 key 供全局归并比较。
   struct ShardTracker {
     const size_t shard_idx;
     rgw_cls_list_ret& result;
@@ -11052,6 +11076,7 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
   }; // ShardTracker
 
   // add the next unique candidate, or return false if we reach the end
+  // 把一个分片的"当前最小条目"放进候选表，供归并时挑全局最小。
   auto next_candidate = [] (CephContext *cct, ShardTracker& t,
                             std::multimap<std::string, size_t>& candidates,
                             size_t tracker_idx) {
@@ -11062,6 +11087,7 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
   };
 
   // one tracker per shard requested (may not be all shards)
+  // 每个被查询的分片建一个游标。
   std::vector<ShardTracker> results_trackers;
   results_trackers.reserve(shard_list_results.size());
   for (auto& r : shard_list_results) {
@@ -11069,10 +11095,12 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
 
     // if any *one* shard's result is truncated, the entire result is
     // truncated
+    // 任何一个分片被截断，整个结果就算截断（不能确定还有没有更小的没读到）。
     *is_truncated = *is_truncated || r.second.is_truncated;
 
     // unless *all* are shards are cls_filtered, the entire result is
     // not filtered
+    // 只有全部分片都在 CLS 端过滤过，整体才算"已过滤"。
     *cls_filtered = *cls_filtered && r.second.cls_filtered;
   }
 
@@ -11080,6 +11108,8 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
   // (key=candidate, value=index into results_trackers); as we consume
   // entries from shards, we replace them with the next entries in the
   // shards until we run out
+  // 候选表：key 是各分片当前的"队头"条目名，value 是它属于哪个游标；
+  // 每次取走全局最小的那个，再把那个分片的游标往前推，补进下一个。
   std::multimap<std::string, size_t> candidates;
   size_t tracker_idx = 0;
   std::vector<size_t> vidx;
@@ -11092,10 +11122,13 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
     ++tracker_idx;
   }
 
+  // last_entry_visited 用来回填 last_entry（翻页 marker）。
   rgw_bucket_dir_entry*
     last_entry_visited = nullptr; // to set last_entry (marker)
+  // 修复坏条目时收集的"建议修改"，最后统一发给 OSD。
   std::map<std::string, bufferlist> updates;
   uint32_t count = 0;
+  // 归并主循环：每次从候选表里挑名字最小的，直到凑够 num_entries 或候选空了。
   while (count < num_entries && !candidates.empty()) {
     r = 0;
     // select the next entry in lexical order (first key in map);
@@ -11110,9 +11143,14 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
     ldpp_dout(dpp, 20) << __func__ << ": currently processing " <<
       dirent.key << " from shard " << tracker.shard_idx << dendl;
 
+    // 这个 key 是否命中"强制检查"过滤器。
     const bool force_check =
       force_check_filter && force_check_filter(dirent.key.name);
 
+    // 什么时候需要向磁盘核实这条索引：
+    //  - 条目说不存在但又不是删除标记/公共前缀（索引可能和磁盘不一致）
+    //  - 条目上还挂着没完成的 pending 操作
+    //  - 过滤器强制要求检查
     if ((!dirent.exists &&
 	 !dirent.is_delete_marker() &&
 	 !dirent.is_common_prefix()) ||
@@ -11121,6 +11159,8 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
       /* there are uncommitted ops. We need to check the current
        * state, and if the tags are old we need to do clean-up as
        * well. */
+      // 重点调用：去 head 对象上 stat 真实状态，比对索引条目；
+      // 不一致的部分写进 updates（稍后发给 OSD 修复）。
       ldout_bitx(bitx, dpp, 20) << "INFO: " << __func__ <<
 	" calling check_disk_state bucket=" << bucket_info.bucket <<
 	" entry=" << dirent.key << dendl_bitx;
@@ -11139,10 +11179,12 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
     const cls_rgw_obj_key dirent_key = dirent.key;
 
     // at this point either r >= 0 or r == -ENOENT
+    // 磁盘上确实存在 → 收进结果；ENOENT → 跳过这条。
     if (r >= 0) { // i.e., if r != -ENOENT
       ldpp_dout(dpp, 10) << __func__ << ": got " <<
 	dirent_key << dendl;
 
+      // 塞进结果 map，同时记住最后访问到的条目（翻页 marker 用）。
       auto [it, inserted] = m.insert_or_assign(name, std::move(dirent));
       last_entry_visited = &it->second;
       if (inserted) {
@@ -11159,6 +11201,7 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
     }
 
     // refresh the candidates map
+    // 把"这个名字"对应的所有游标都推进一格，再把它们的下一个候选放回候选表。
     vidx.clear();
     bool need_to_stop = false;
     auto range = candidates.equal_range(name);
@@ -11170,6 +11213,8 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
       auto& tracker_match = results_trackers.at(idx);
       tracker_match.advance();
       next_candidate(cct, tracker_match, candidates, idx);
+      // 某个分片读到头了但它的返回是"被截断"：说明它后面还有条目没读到，
+      // 后面可能有比当前更小的 key，不能继续猜。
       if (tracker_match.at_end() && tracker_match.is_truncated()) {
         need_to_stop = true;
         break;
@@ -11189,6 +11234,8 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
   } // while we haven't provided requested # of result entries
 
   // suggest updates if there are any
+  // 把 check_disk_state 收集到的差异"建议"异步发给 OSD（让索引向磁盘看齐）。
+  // 丢了也没关系，下次列表还会再发现。
   for (auto& miter : updates) {
     if (miter.second.length()) {
       ObjectWriteOperation o;
@@ -11208,6 +11255,7 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
 
   // determine truncation by checking if all the returned entries are
   // consumed or not
+  // 收尾判断是否截断：任何一个分片还有没读完的条目、或它自己被截断 → 算截断。
   *is_truncated = false;
   for (const auto& t : results_trackers) {
     if (!t.at_end() || t.is_truncated()) {
@@ -11226,6 +11274,7 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
       count << ", which is truncated" << dendl;
   }
 
+  // 把最后处理到的条目 key 回填给调用方当翻页 marker。
   if (last_entry_visited != nullptr && last_entry) {
     *last_entry = last_entry_visited->key;
     ldpp_dout(dpp, 20) << __func__ <<
