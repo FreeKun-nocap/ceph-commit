@@ -971,6 +971,10 @@ struct ListReader : rgwrados::shard_io::RadosReader {
   }
 };
 
+/**
+ * 批量向各索引分片发"列桶"读请求：把每个分片对象包成一个 ListReader，
+ * 按并发上限异步发出去，把各分片的返回收进 results（key = 分片号）。
+ */
 int RGWSI_BucketIndex_RADOS::list_objects(const DoutPrefixProvider* dpp, optional_yield y,
                                           librados::IoCtx& index_pool,
                                           const std::map<int, string>& bucket_objs,
@@ -980,17 +984,21 @@ int RGWSI_BucketIndex_RADOS::list_objects(const DoutPrefixProvider* dpp, optiona
                                           uint32_t num_entries, bool list_versions,
                                           std::map<int, rgw_cls_list_ret>& results)
 {
+  // 同时在飞的分片请求数上限。
   const size_t max_aio = cct->_conf->rgw_bucket_index_max_aio;
   boost::system::error_code ec;
   if (y) {
+    // 协程路径：挂起当前协程，等在协程自己的 executor 上把各分片都读完。
     // run on the coroutine's executor and suspend until completion
     auto yield = y.get_yield_context();
     auto ex = yield.get_executor();
     auto reader = ListReader{*dpp, ex, index_pool, start_obj, prefix, delimiter,
                              num_entries, list_versions, results};
 
+    // 重点调用：并发读所有分片（每个分片一个读请求，受 max_aio 限流）。
     rgwrados::shard_io::async_reads(reader, bucket_objs, max_aio, yield[ec]);
   } else {
+    // 非协程路径：在系统 executor 的 strand 上跑，用条件变量阻塞等结果。
     // run a strand on the system executor and block on a condition variable
     auto ex = boost::asio::make_strand(boost::asio::system_executor{});
     auto reader = ListReader{*dpp, ex, index_pool, start_obj, prefix, delimiter,
@@ -1000,6 +1008,7 @@ int RGWSI_BucketIndex_RADOS::list_objects(const DoutPrefixProvider* dpp, optiona
     rgwrados::shard_io::async_reads(reader, bucket_objs, max_aio,
                                     ceph::async::use_blocked[ec]);
   }
+  // 把 boost 的 error_code 转回普通的负错误码。
   return ceph::from_error_code(ec);
 }
 
