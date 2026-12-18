@@ -5856,30 +5856,40 @@ void RGWDeleteObj::pre_exec()
   rgw_bucket_object_pre_exec(s);
 }
 
+/**
+ * 删除对象（S3 DELETE）的主流程：先查状态和对象锁，再准备通知，
+ * 然后把删除交给 sal 层的 delete_obj（内部会删 head、更新索引、把 tail 交给 GC）。
+ */
 void RGWDeleteObj::execute(optional_yield y)
 {
+  // 桶不存在：404。
   if (!s->bucket_exists) {
     op_ret = -ERR_NO_SUCH_BUCKET;
     return;
   }
 
+  // 必须指定了对象名。
   if (!rgw::sal::Object::empty(s->object.get())) {
     uint64_t obj_size = 0;
     std::string etag;
     bool null_verid;
     {
       int state_loaded = -1;
+      // 带版本号删且桶开了对象锁（WORM）时要检查能不能删。
       bool check_obj_lock = s->object->have_instance() && s->bucket->get_info().obj_lock_enabled();
       null_verid = (s->object->get_instance() == "null");
 
+      // 读对象状态（是否存在、大小、属性）；顺带拿到 etag/obj_size 后面记日志用。
       op_ret = state_loaded = s->object->load_obj_state(this, s->yield, true);
       if (op_ret < 0) {
+        // 生命周期过期 / SLO 删除会把"对象不存在"当正常情况处理。
         if (need_object_expiration() || multipart_delete) {
           return;
         }
 
         if (check_obj_lock) {
           /* check if obj exists, read orig attrs */
+          // 对象不存在也可能是删除标记，那就没什么可锁的。
           if (op_ret == -ENOENT) {
             /* object maybe delete_marker, skip check_obj_lock*/
             check_obj_lock = false;
@@ -5893,7 +5903,9 @@ void RGWDeleteObj::execute(optional_yield y)
       }
 
       // ignore return value from get_obj_attrs in all other cases
+      // 上面 load_obj_state 的失败在非特殊场景下被忽略，按"可以继续删"处理。
       op_ret = 0;
+      // 对象锁检查：受保护的对象不满足规则就不让删。
       if (check_obj_lock) {
         ceph_assert(state_loaded == 0);
         int object_lock_response = verify_object_lock(this, s->object->get_attrs(), bypass_perm, bypass_governance_mode);
@@ -5906,6 +5918,7 @@ void RGWDeleteObj::execute(optional_yield y)
         }
       }
 
+      // 删 SLO（分段大对象）：不是直接删，而是把它引用的各个 segment 也删掉。
       if (multipart_delete) {
         if (state_loaded < 0) {
           op_ret = -ERR_NOT_SLO_MANIFEST;
@@ -5913,6 +5926,7 @@ void RGWDeleteObj::execute(optional_yield y)
         }
 
 	bufferlist slo_attr;
+	// 读 SLO 清单，按清单去删各段。
 	if (s->object->get_attr(RGW_ATTR_SLO_MANIFEST, slo_attr)) {
           op_ret = handle_slo_manifest(slo_attr, y);
           if (op_ret < 0) {
@@ -5927,6 +5941,8 @@ void RGWDeleteObj::execute(optional_yield y)
     }
 
     // make reservation for notification if needed
+    // 提前预约通知名额：版本化桶里"没指定版本号"的删除产生的是
+    // 创建删除标记事件（ObjectRemovedDeleteMarkerCreated），否则是普通删除事件。
     const auto versioned_object = s->bucket->versioning_enabled();
     const auto event_type = versioned_object &&
       s->object->get_instance().empty() ?
@@ -5940,9 +5956,12 @@ void RGWDeleteObj::execute(optional_yield y)
       return;
     }
 
+    // 删除按原子操作处理（走加锁的原子修改流程）。
     s->object->set_atomic(true);
     
     bool ver_restored = false;
+    // Swift 版本化恢复：删当前对象前尝试把上一个版本恢复成当前。
+    // （Swift 路径，不深入）
     op_ret = s->object->swift_versioning_restore(s->owner, s->user->get_id(),
                                                  ver_restored, this, y);
     if (op_ret < 0) {
@@ -5955,11 +5974,13 @@ void RGWDeleteObj::execute(optional_yield y)
       /* Swift's versioning mechanism hasn't found any previous version of
        * the object that could be restored. This means we should proceed
        * with the regular delete path. */
+      // 拿到系统版本化参数（olh_epoch / version_id），准备走正常删除。
       op_ret = get_system_versioning_params(s, &epoch, &version_id);
       if (op_ret < 0) {
 	return;
       }
 
+      // 组装删除参数：版本化状态、条件头、epoch、要删的版本号等。
       std::unique_ptr<rgw::sal::Object::DeleteOp> del_op = s->object->get_delete_op();
       del_op->params.obj_owner = s->owner;
       del_op->params.bucket_owner = s->bucket_owner.id;
@@ -5973,11 +5994,13 @@ void RGWDeleteObj::execute(optional_yield y)
       del_op->params.size_match = size_match;
       del_op->params.if_match = if_match;
 #ifdef WITH_RADOSGW_D4N
+      // D4N 缓存模式：带 x-rgw-cache-request 头表示"只查缓存、不回源"。
       if (s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST") && (g_conf().get_val<std::string>("rgw_filter") == "d4n")) {
 		dynamic_cast<rgw::sal::D4NFilterObject*>(s->object.get())->set_cache_request();
       }
 #endif
 
+      // 重点调用：真正执行删除（sal → RGWRados::Object::Delete::delete_obj）。
       op_ret = del_op->delete_obj(this, y, rgw::sal::FLAG_LOG_OP);
       if (op_ret >= 0) {
 	delete_marker = del_op->result.delete_marker;
@@ -5986,12 +6009,14 @@ void RGWDeleteObj::execute(optional_yield y)
 
       /* Check whether the object has expired. Swift API documentation
        * stands that we should return 404 Not Found in such case. */
+      // 删的是已过期对象：Swift 要求返回 404。
       if (need_object_expiration() && s->object->is_expired()) {
         op_ret = -ENOENT;
         return;
       }
     }
 
+    // 删除成功才记桶日志（失败只告警，不影响结果）。
     if (op_ret == 0) {
       if (auto ret = rgw::bucketlogging::log_record(driver, rgw::bucketlogging::LoggingType::Journal, s->object.get(), s, canonical_name(), etag, obj_size, this, y, false, false); ret < 0) {
           // don't reply with an error in case of failed delete logging
@@ -5999,6 +6024,8 @@ void RGWDeleteObj::execute(optional_yield y)
       }
     }
 
+    // 并发竞争导致的失败：ECANCELED（对象被并发改了）算"删成功"；
+    // 某些场景（no_precondition_error）下前置条件失败也不报错。
     if (op_ret == -ECANCELED) {
       op_ret = 0;
     }
@@ -6006,6 +6033,7 @@ void RGWDeleteObj::execute(optional_yield y)
       op_ret = 0;
     }
 
+    // 打点：删除计数、删除字节数、耗时。
     auto counters = rgw::op_counters::get(s);
     rgw::op_counters::inc(counters, l_rgw_op_del_obj, 1);
     rgw::op_counters::inc(counters, l_rgw_op_del_obj_b, obj_size);
@@ -6016,12 +6044,14 @@ void RGWDeleteObj::execute(optional_yield y)
     }
 
     // send request to notification manager
+    // 发 ObjectRemoved 通知（失败不回滚删除，只记错误）。
     int ret = res->publish_commit(this, obj_size, ceph::real_clock::now(), etag, version_id);
     if (ret < 0) {
       ldpp_dout(this, 1) << "ERROR: publishing notification failed, with error: " << ret << dendl;
       // too late to rollback operation, hence op_ret is not set here
     }
   } else {
+    // 没指定对象名：非法请求。
     op_ret = -EINVAL;
   }
 }

@@ -924,12 +924,18 @@ int RGWSI_BucketIndex_RADOS::rebuild_index(const DoutPrefixProvider *dpp,
   return ceph::from_error_code(ec);
 }
 
+/**
+ * 各索引分片的"读请求描述器"：告诉批量读框架每个分片该发什么读请求、
+ * 返回结果怎么归类（成功 / 往前推一点再试 / 报错）。
+ */
 struct ListReader : rgwrados::shard_io::RadosReader {
+  // 查询条件（prefix/delimiter/条数/是否列版本）和起始 marker。
   const cls_rgw_obj_key& start_obj;
   const std::string& prefix;
   const std::string& delimiter;
   uint32_t num_entries;
   bool list_versions;
+  // 读到的结果按分片号存这里（引用外部传入的 map）。
   std::map<int, rgw_cls_list_ret>& results;
 
   ListReader(const DoutPrefixProvider& dpp,
@@ -945,6 +951,7 @@ struct ListReader : rgwrados::shard_io::RadosReader {
       num_entries(num_entries), list_versions(list_versions),
       results(results)
   {}
+  // 给某个分片拼出一次 CLS 读操作（重点看：marker 用哪个）。
   void prepare_read(int shard, librados::ObjectReadOperation& op) override {
     // set the marker depending on whether we've already queried this
     // shard and gotten a RGWBIAdvanceAndRetryError (defined
@@ -952,13 +959,18 @@ struct ListReader : rgwrados::shard_io::RadosReader {
     // to advance the search, otherwise use the marker passed in by the
     // caller
     auto& result = results[shard];
+    // 这个分片之前查过且被要求"推进后再查"：用它给的 marker；
+    // 否则用调用方最初传的起点。
     const cls_rgw_obj_key& marker =
         result.marker.empty() ? start_obj : result.marker;
+    // 重点调用：打包 CLS 请求（真正的 osd 端逻辑在 rgw_bucket_list）。
     cls_rgw_bucket_list_op(op, marker, prefix, delimiter,
                            num_entries, list_versions, &result);
   }
+  // 看这次读的结果决定下一步：重试 / 报错 / 成功。
   Result on_complete(int, boost::system::error_code ec) override {
     if (ec.value() == -RGWBIAdvanceAndRetryError) {
+      // OSD 说"这一片读到的太少，用返回的 marker 往前推一点再查一次"。
       return Result::Retry;
     } else if (ec) {
       return Result::Error;
@@ -966,6 +978,7 @@ struct ListReader : rgwrados::shard_io::RadosReader {
       return Result::Success;
     }
   }
+  // 日志前缀。
   void add_prefix(std::ostream& out) const override {
     out << "sharded list objects: ";
   }

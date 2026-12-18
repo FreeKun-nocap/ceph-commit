@@ -542,15 +542,22 @@ static int read_bucket_header(cls_method_context_t hctx,
   return 0;
 }
 
+/**
+ * OSD 端：在单个索引分片上按 key 顺序读出一批条目。
+ * 从 omap 里按前缀读 key，逐条解出对象名，做可见性/公共前缀处理，
+ * 凑够请求条数或读完为止，带截断标记和下一页 marker 返回。
+ */
 int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 {
   // maximum number of calls to get_obj_vals we'll try; compromise
   // between wanting to return the requested # of entries, but not
   // wanting to slow down this op with too many omap reads
+  // 最多向 omap 要 max_attempts 次数据：想要凑够条数，又不想一次 op 里读太多次。
   constexpr int max_attempts = 8;
 
   auto iter = in->cbegin();
 
+  // 解开请求：起点、要多少条、前缀、分隔符、是否列版本。
   rgw_cls_list_op op;
   try {
     decode(op, iter);
@@ -563,10 +570,12 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
           __func__, op.start_obj.to_string().c_str(), op.num_entries,
           op.filter_prefix.c_str(), op.delimiter.c_str(), (int)op.list_versions);
 
+  // 返回结果：目录条目（key 有序的 map）+ 各自的索引头。
   rgw_cls_list_ret ret;
   rgw_bucket_dir& new_dir = ret.dir;
   auto& name_entry_map = new_dir.m; // map of keys to entries
 
+  // 读索引头（统计、reshard 状态）。
   int rc = read_bucket_header(hctx, &new_dir.header);
   if (rc < 0) {
     CLS_LOG(1, "ERROR: %s: failed to read header", __func__);
@@ -574,6 +583,7 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   }
 
   // some calls just want the header and request 0 entries
+  // 只要 header 不要条目的请求：直接回。
   if (op.num_entries <= 0) {
     ret.is_truncated = false;
     encode(ret, *out);
@@ -583,23 +593,30 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   // key that we can start listing at, one of a) sent in by caller, b)
   // last item visited, or c) when delimiter present, a key that will
   // move past the subdirectory
+  // 当前从哪个 omap key 往后读（起点是调用方给的，后面会不断往前推）。
   std::string start_after_omap_key;
+  // 把逻辑上的对象 key（名字+版本等）编码成 omap 里真实存的 key 形式。
   encode_list_index_key(hctx, op.start_obj, &start_after_omap_key);
 
   // this is set whenever start_after_omap_key is set to keep them in
   // sync since this will be the returned marker when a marker is
   // returned
+  // 和 start_after_omap_key 保持同步的"逻辑 key"，有截断时当 marker 回给调用方。
   cls_rgw_obj_key start_after_entry_key;
 
   // last key stored in result, so if we have to call get_obj_vals
   // multiple times, we do not add the overlap to result
+  // 上一次收进结果的 omap key，避免多轮 get_obj_vals 重叠时重复添加。
   std::string prev_omap_key;
 
   // last prefix_key stored in result, so we can skip over entries
   // with the same prefix_key
+  // 上一次收进结果的公共前缀，用来跳过同一前缀下的其它对象。
   std::string prev_prefix_omap_key;
 
+  // done：是不是不用再继续读 omap 了。
   bool done = false;   // whether we need to keep calling get_obj_vals
+  // more：get_obj_vals 的输出参数，表示 omap 后面还有没有数据。
   bool more = true;    // output parameter of get_obj_vals
   bool has_delimiter = !op.delimiter.empty();
 
@@ -608,9 +625,11 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
       boost::algorithm::ends_with(start_after_omap_key, op.delimiter)) {
     // advance past all subdirectory entries if we start after a
     // subdirectory
+    // 起点本身停在一个"目录"上：直接跳到这个目录后面，不然会把整片目录再列一遍。
     start_after_omap_key = cls_rgw_after_delim(start_after_omap_key);
   }
 
+  // 最多试 max_attempts 轮：每轮从 omap 要一批，遇到被过滤/跳过的就在下一轮接着要。
   for (int attempt = 0;
        attempt < max_attempts &&
 	 more &&
@@ -622,6 +641,7 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
     // note: get_obj_vals skips past the "ugly namespace" (i.e.,
     // entries that start with the BI_PREFIX_CHAR), so no need to
     // check for such entries
+    // 重点调用：从 omap 里按 key 顺序读一批（自动跳过多版本的特殊前缀区）。
     rc = get_obj_vals(hctx, start_after_omap_key, op.filter_prefix,
 		      op.num_entries - name_entry_map.size(),
 		      &keys, &more);
@@ -631,8 +651,10 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
     CLS_LOG(20, "%s: on attempt %d get_obj_vls returned %ld entries, more=%d",
 	    __func__, attempt, keys.size(), more);
 
+    // 一条都没读到：后面没东西了，收工。
     done = keys.empty();
 
+    // 逐条解析：过滤、解 key、处理公共前缀。
     for (auto kiter = keys.cbegin(); kiter != keys.cend(); ++kiter) {
       rgw_bucket_dir_entry entry;
       try {
@@ -645,11 +667,13 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
         return -EINVAL;
       }
 
+      // 处理到哪就把游标推过去（若后面截断，这里就是下一页的 marker）。
       start_after_omap_key = kiter->first;
       start_after_entry_key = entry.key;
       CLS_LOG(20, "%s: working on key=%s len=%zu",
 	      __func__, kiter->first.c_str(), kiter->first.size());
 
+      // 把 omap 里的原始 key 解回逻辑对象 key（名字/版本等）。
       cls_rgw_obj_key key;
       uint64_t ver;
       int ret = decode_list_index_key(kiter->first, &key, &ver);
@@ -666,12 +690,14 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
       }
 
       // filter out noncurrent versions, delete markers, and initial marker
+      // 不列版本时：不可见条目（旧版本/删除标记）、以及起点本身的对象，都跳过。
       if (!op.list_versions &&
 	  (!entry.is_visible() || op.start_obj.name == key.name)) {
         CLS_LOG(20, "%s: entry %s[%s] is not visible",
 		__func__, key.name.c_str(), key.instance.c_str());
 
         // advance past any versioned entries for this name
+        // 把这个名字下的所有版本条目一次跳完（它们按版本排序排在一起）。
         start_after_omap_key = cls_rgw_after_versions(key.name);
         start_after_entry_key.set(start_after_omap_key);
 
@@ -680,20 +706,24 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
         continue;
       }
 
+      // 带 delimiter：名字里前缀之后还有分隔符的，折叠成公共前缀。
       if (has_delimiter) {
         int delim_pos = key.name.find(op.delimiter, op.filter_prefix.size());
 
         if (delim_pos >= 0) {
 	  /* extract key with trailing delimiter */
+	  // 取"前缀 + 分隔符"作为公共前缀的名字。
           string prefix_key =
 	    key.name.substr(0, delim_pos + op.delimiter.length());
 
+	  // 同一前缀只收一条，后面的同前缀对象直接跳过。
 	  if (prefix_key == prev_prefix_omap_key) {
 	    continue; // we've already added this;
 	  } else {
 	    prev_prefix_omap_key = prefix_key;
 	  }
 
+	  // 名额没满就放一个"假条目"进结果（只是占位，让上层知道有这个前缀）。
 	  if (name_entry_map.size() < op.num_entries) {
 	    rgw_bucket_dir_entry proxy_entry;
 	    cls_rgw_obj_key proxy_key(prefix_key);
@@ -709,11 +739,13 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 	  // make sure that if this is the last item added to the
 	  // result from this call to get_obj_vals, the next call will
 	  // skip past rest of "subdirectory"
+	  // 把游标推到整个"子目录"之后，下次 get_obj_vals 不会再读这片。
 	  start_after_omap_key = cls_rgw_after_delim(prefix_key);
 	  start_after_entry_key.set(start_after_omap_key);
 
 	  // advance past this subdirectory, but then back up one,
 	  // so the loop increment will put us in the right place
+	  // 回退一格，让循环的 ++kiter 正好落在下一项。
 	  kiter = keys.lower_bound(start_after_omap_key);
 	  --kiter;
 
@@ -722,8 +754,10 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 
 	// no delimiter after prefix found, so this is a "top-level"
 	// item and we can just fall through
+	// 前缀之后没有分隔符：这就是当前这层的普通对象，往下走到"收条目"。
       }
 
+      // 普通对象：名额没满且不是刚收过的同一个 key，就收进结果。
       if (name_entry_map.size() < op.num_entries &&
 	  kiter->first != prev_omap_key) {
         name_entry_map[kiter->first] = entry;
@@ -735,6 +769,8 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
     } // for (auto kiter...
   } // for (int attempt...
 
+  // 还没读尽（more）且不是因为没数据（!done）：算截断；
+  // 截断时把当前游标当下一页的起点回给调用方。
   ret.is_truncated = more && !done;
   if (ret.is_truncated) {
     ret.marker = start_after_entry_key;
@@ -743,6 +779,8 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 	  __func__, ret.dir.m.size(), ret.is_truncated);
   encode(ret, *out);
 
+  // 截断了却一条也没凑出来：返回特殊错误码，让客户端"往前推一点再查"，
+  // 避免调用方拿着同一个起点反复来要、原地打转。
   if (ret.is_truncated && name_entry_map.size() == 0) {
     CLS_LOG(5, "%s: returning value RGWBIAdvanceAndRetryError", __func__);
     return RGWBIAdvanceAndRetryError;
